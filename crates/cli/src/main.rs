@@ -1,6 +1,7 @@
 mod client;
 mod commands;
 mod tui;
+mod git_hooks;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -82,8 +83,33 @@ enum Cmd {
     },
     /// Systemd user unit management
     Systemd { #[command(subcommand)] cmd: Option<SystemdCmd> },
+    /// Git hook integration
+    Git {
+        #[command(subcommand)]
+        cmd: GitCmd,
+    },
     /// Interactive TUI (default)
     Tui,
+}
+
+#[derive(Subcommand)]
+enum GitCmd {
+    /// Install the post-checkout hook into .git/hooks/
+    Install {
+        /// Overwrite an existing non-portpilot hook
+        #[arg(short, long)]
+        force: bool,
+    },
+    /// Remove the portpilot hook
+    Uninstall,
+    /// Show hook installation status
+    Status,
+    /// Check for port conflicts (used by the hook; also runnable manually)
+    Check {
+        /// Suppress non-conflict output (used by the hook)
+        #[arg(short, long)]
+        quiet: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -134,6 +160,12 @@ async fn main() -> Result<()> {
         Some(Cmd::Docker { cmd }) => match cmd {
             None | Some(DockerCmd::List) => commands::docker().await,
             Some(DockerCmd::Stop { target, force }) => commands::docker_stop(target, force).await,
+        },
+        Some(Cmd::Git { cmd }) => match cmd {
+            GitCmd::Install { force } => commands::git_install(force).await,
+            GitCmd::Uninstall => commands::git_uninstall().await,
+            GitCmd::Status => commands::git_status().await,
+            GitCmd::Check { quiet } => commands::git_check(quiet).await,
         },
         Some(Cmd::Env { cmd }) => match cmd.unwrap_or(EnvCmd::Show) {
             EnvCmd::Show => commands::env_show().await,

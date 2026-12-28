@@ -7,7 +7,8 @@ use portpilot_core::env_file::{resolve_preferred_port, write_env_port};
 use portpilot_core::project::project_for_path;
 use anyhow::{anyhow, Result};
 use tokio::process::Command;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use crate::git_hooks;
 use std::time::{Duration, Instant};
 use portpilot_core::project::stable_id;
 
@@ -1021,4 +1022,171 @@ fn summarize_event(event: &Event) -> String {
         Event::SystemdDetected { port, info } => format!("SYSTEMD+ port={} unit={}", port, info.unit),
         Event::SystemdRemoved { port, unit } => format!("SYSTEMD- port={} unit={}", port, unit),
     }
+}
+
+
+/// Install PortPilot's advisory post-checkout hook in the current repository.
+pub async fn git_install(force: bool) -> Result<()> {
+    let git_dir = git_hooks::git_dir_from_cwd()
+        .map_err(|_| anyhow!("not in a git repository"))?;
+    let hooks_dir = git_dir.join("hooks");
+    git_hooks::install_hook(
+        &hooks_dir,
+        "post-checkout",
+        git_hooks::POST_CHECKOUT_HOOK,
+        force,
+    )?;
+
+    let hook_path = hooks_dir.join("post-checkout");
+    eprintln!("[portpilot] installed hook: {}", hook_path.display());
+    eprintln!("[portpilot] runs `portpilot git check --quiet` on branch checkout");
+    eprintln!("[portpilot] daemon must be running for warnings to appear");
+    Ok(())
+}
+
+pub async fn git_uninstall() -> Result<()> {
+    let git_dir = git_hooks::git_dir_from_cwd()
+        .map_err(|_| anyhow!("not in a git repository"))?;
+    let hooks_dir = git_dir.join("hooks");
+    match git_hooks::uninstall_hook(&hooks_dir, "post-checkout")? {
+        true => eprintln!("[portpilot] removed post-checkout hook"),
+        false => eprintln!("[portpilot] no post-checkout hook found"),
+    }
+    Ok(())
+}
+
+pub async fn git_status() -> Result<()> {
+    let git_dir = match git_hooks::git_dir_from_cwd() {
+        Ok(dir) => dir,
+        Err(_) => {
+            eprintln!("not in a git repository");
+            return Ok(());
+        }
+    };
+    let hooks_dir = git_dir.join("hooks");
+    println!("Git dir:        {}", git_dir.display());
+    println!("Hooks dir:      {}", hooks_dir.display());
+
+    let hook_path = hooks_dir.join("post-checkout");
+    if !hook_path.exists() && std::fs::symlink_metadata(&hook_path).is_err() {
+        println!("post-checkout:  not installed");
+        println!();
+        println!("Install with:   portpilot git install");
+    } else if git_hooks::is_installed(&hooks_dir, "post-checkout") {
+        println!("post-checkout:  installed by portpilot ✓");
+    } else {
+        println!("post-checkout:  exists but not ours");
+        println!("                → portpilot git install --force  to replace");
+    }
+    Ok(())
+}
+
+/// The public check wrapper is deliberately non-failing so Git checkout is never blocked.
+pub async fn git_check(quiet: bool) -> Result<()> {
+    if let Err(error) = git_check_inner(quiet).await {
+        if !quiet {
+            eprintln!("[portpilot] check error: {error}");
+        }
+    }
+    Ok(())
+}
+
+async fn git_check_inner(quiet: bool) -> Result<()> {
+    let cwd = std::env::current_dir()?;
+    let project = project_for_path(&cwd)
+        .ok_or_else(|| anyhow!("no project marker above {}", cwd.display()))?;
+    let mut wanted: HashMap<u16, String> = HashMap::new();
+
+    if let Some((port, source)) = resolve_preferred_port(std::path::Path::new(&project.root)) {
+        wanted.insert(port, source.to_string());
+    }
+
+    let client = Client::new();
+    let projects: Vec<Project> = match client.call(Request::ListProjects).await {
+        Ok(response) if response.ok => serde_json::from_value(response.payload.unwrap_or_default())?,
+        Ok(response) => {
+            if !quiet { eprintln!("[portpilot] daemon unavailable — skipping port check: {}", response.error.unwrap_or_default()); }
+            return Ok(());
+        }
+        Err(error) => {
+            if !quiet { eprintln!("[portpilot] daemon not running — skipping port check ({error})"); }
+            return Ok(());
+        }
+    };
+
+    if let Some(registry_project) = projects.iter().find(|item| {
+        item.id == project.id || item.root == project.root
+    }) {
+        for port in &registry_project.expected_ports {
+            wanted.entry(*port).or_insert_with(|| "registry expected_ports".to_string());
+        }
+    }
+
+    if wanted.is_empty() {
+        if !quiet {
+            eprintln!("[portpilot] no expected ports for '{}'", project.name);
+        }
+        return Ok(());
+    }
+
+    let ports: Vec<PortEntry> = match client.call(Request::ListPorts).await {
+        Ok(response) if response.ok => serde_json::from_value(response.payload.unwrap_or_default())?,
+        Ok(response) => {
+            if !quiet { eprintln!("[portpilot] could not list ports — skipping check: {}", response.error.unwrap_or_default()); }
+            return Ok(());
+        }
+        Err(error) => {
+            if !quiet { eprintln!("[portpilot] could not list ports — skipping check: {error}"); }
+            return Ok(());
+        }
+    };
+
+    // If leases cannot be read, skip rather than falsely flagging this project's own service.
+    let leases: Vec<Lease> = match client.call(Request::ListLeases).await {
+        Ok(response) if response.ok => serde_json::from_value(response.payload.unwrap_or_default())?,
+        Ok(response) => {
+            if !quiet { eprintln!("[portpilot] could not list leases — skipping check: {}", response.error.unwrap_or_default()); }
+            return Ok(());
+        }
+        Err(error) => {
+            if !quiet { eprintln!("[portpilot] could not list leases — skipping check: {error}"); }
+            return Ok(());
+        }
+    };
+
+    let mut wanted_sorted: Vec<(u16, String)> = wanted.into_iter().collect();
+    wanted_sorted.sort_by_key(|(port, _)| *port);
+    let mut conflicts = 0u32;
+
+    for (port, source) in &wanted_sorted {
+        let leased_by_us = leases.iter().any(|lease| {
+            lease.port == *port && lease.project_id == project.id
+        });
+
+        match ports.iter().find(|entry| entry.port == *port) {
+            Some(_) if leased_by_us => {
+                if !quiet {
+                    eprintln!("[portpilot] ✓ port {} ({}) — leased by '{}'", port, source, project.name);
+                }
+            }
+            Some(entry) => {
+                let owner = entry.docker.as_ref()
+                    .map(|docker| format!("docker container '{}'", docker.container_name))
+                    .or_else(|| entry.systemd.as_ref().map(|systemd| format!("systemd unit '{}'", systemd.unit)))
+                    .unwrap_or_else(|| format!("process '{}' (pid {:?})", entry.process_name, entry.pid));
+                eprintln!("[portpilot] ⚠ port {} ({}) is in use by {}", port, source, owner);
+                conflicts += 1;
+            }
+            None => {
+                if !quiet {
+                    eprintln!("[portpilot] ✓ port {} ({}) is free", port, source);
+                }
+            }
+        }
+    }
+
+    if conflicts > 0 {
+        eprintln!("[portpilot] {} conflict(s) — your dev server may fail to start", conflicts);
+    }
+    Ok(())
 }
