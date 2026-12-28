@@ -26,12 +26,16 @@ async fn stop_docker_compose(project_name: &str, working_dir: &str) -> anyhow::R
     use tokio::process::Command;
     if working_dir.trim().is_empty() { anyhow::bail!("working_dir is required for docker compose down"); }
     if !Path::new(working_dir).is_dir() { anyhow::bail!("working_dir does not exist: {working_dir}"); }
-    let config = discover_compose_config(project_name).await;
+    let config_files = discover_compose_config(project_name).await;
     let mut command = Command::new("docker");
-    if let Some(file) = config {
-        command.args(["compose", "-f", &file, "-p", project_name, "down"]);
+    command.arg("compose");
+    if let Some(files) = config_files {
+        for file in files {
+            command.arg("-f").arg(file);
+        }
+        command.args(["-p", project_name, "down"]);
     } else {
-        command.args(["compose", "--project-directory", working_dir, "-p", project_name, "down"]);
+        command.args(["--project-directory", working_dir, "-p", project_name, "down"]);
     }
     let output = command.output().await?;
     if output.status.success() {
@@ -43,7 +47,7 @@ async fn stop_docker_compose(project_name: &str, working_dir: &str) -> anyhow::R
     }
 }
 
-async fn discover_compose_config(project_name: &str) -> Option<String> {
+async fn discover_compose_config(project_name: &str) -> Option<Vec<String>> {
     use tokio::process::Command;
     let output = Command::new("docker").args(["compose", "ls", "--format", "json"]).output().await.ok()?;
     if !output.status.success() { return None; }
@@ -51,8 +55,9 @@ async fn discover_compose_config(project_name: &str) -> Option<String> {
     for entry in entries {
         if entry.get("Name").and_then(|value| value.as_str()) == Some(project_name) {
             if let Some(files) = entry.get("ConfigFiles").and_then(|value| value.as_str()) {
-                let first = files.split(',').next().unwrap_or("").trim();
-                if !first.is_empty() { return Some(first.to_string()); }
+                let paths: Vec<String> = files.split(',').map(str::trim)
+                    .filter(|path| !path.is_empty()).map(str::to_owned).collect();
+                if !paths.is_empty() { return Some(paths); }
             }
         }
     }
