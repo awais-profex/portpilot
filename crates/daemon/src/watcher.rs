@@ -72,7 +72,9 @@ pub async fn watch_loop(state: Arc<SharedState>, interval_ms: u64) {
                 }
 
                 if registry_available { *state.orphans.write().await = next_orphans; }
+                let scanned_count = entries.len();
                 *state.ports.write().await = entries;
+                let _ = state.events.send(Event::ScanTick { at: chrono::Utc::now(), count: scanned_count });
 
                 let bound: HashSet<u16> = state.ports.read().await.iter().map(|p| p.port).collect();
                 reap_leases(&state, &bound).await;
