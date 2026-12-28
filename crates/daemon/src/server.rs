@@ -8,6 +8,18 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::broadcast;
 
+#[cfg(unix)]
+fn kill_group_or_pid(pid: u32, signal: i32) -> i32 {
+    let rc = unsafe { libc::kill(-(pid as i32), signal) };
+    if rc == 0 { return 0; }
+    if std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+        return unsafe { libc::kill(pid as i32, signal) };
+    }
+    rc
+}
+#[cfg(not(unix))]
+fn kill_group_or_pid(_pid: u32, _signal: i32) -> i32 { -1 }
+
 pub async fn run(socket_path: &str, state: Arc<SharedState>) -> Result<()> {
     let _ = std::fs::remove_file(socket_path);
     let listener = UnixListener::bind(socket_path)?;
@@ -176,7 +188,7 @@ async fn dispatch(req: Request, state: &Arc<SharedState>) -> Response {
             }
 
             let sig = if force { libc::SIGKILL } else { libc::SIGTERM };
-            let rc = unsafe { libc::kill(pid as i32, sig) };
+            let rc = kill_group_or_pid(pid, sig);
             if rc != 0 {
                 let err = std::io::Error::last_os_error();
                 let still_bound = state.ports.read().await.iter().any(|p| p.port == lease.port);

@@ -7,6 +7,26 @@ use anyhow::{anyhow, Result};
 use tokio::process::Command;
 use std::time::Duration;
 
+#[cfg(unix)]
+fn set_process_group(cmd: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    unsafe {
+        cmd.as_std_mut().pre_exec(|| {
+            if libc::setpgid(0, 0) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+#[cfg(not(unix))]
+fn set_process_group(_cmd: &mut Command) {}
+#[cfg(unix)]
+fn signal_process_group(pid: u32, signal: i32) -> std::io::Result<()> {
+    if unsafe { libc::kill(-(pid as i32), signal) } == 0 { Ok(()) }
+    else { Err(std::io::Error::last_os_error()) }
+}
+
 pub async fn list(port_filter: Option<u16>) -> Result<()> {
     let c = Client::new();
     let resp = c.call(Request::ListPorts).await?;
@@ -98,16 +118,18 @@ pub async fn run(cmd: Vec<String>, port_override: Option<u16>, write_env: bool) 
 
     eprintln!("[portpilot] project={} port={} lease={}", project.name, lease.port, lease.lease_id);
     eprintln!("[portpilot] running: {}", cmd.join(" "));
-    let mut child = Command::new(&cmd[0])
+    let mut builder = Command::new(&cmd[0]);
+    builder
         .args(&cmd[1..])
         .current_dir(&cwd)
         .env("PORT", lease.port.to_string())
         .env("PORTPILOT_PORT", lease.port.to_string())
         .env("PORTPILOT_PROJECT", &project.name)
-        .env("PORTPILOT_LEASE", &lease.lease_id)
-        .spawn()?;
-
-    let status = wait_for_child(&mut child).await?;
+        .env("PORTPILOT_LEASE", &lease.lease_id);
+    set_process_group(&mut builder);
+    let mut child = builder.spawn()?;
+    let pid = child.id().ok_or_else(|| anyhow!("spawned process has no pid"))?;
+    let status = wait_for_child(pid, &mut child).await?;
     let _ = client.call(Request::ReleaseLease { lease_id: lease.lease_id }).await;
     eprintln!("[portpilot] child exited with {:?}", status.code());
     std::process::exit(status.code().unwrap_or(1));
@@ -168,6 +190,7 @@ pub async fn up(
         let out = std::fs::File::create(&log_file)?;
         let err = out.try_clone()?;
         builder.stdout(out).stderr(err).stdin(std::process::Stdio::null());
+        set_process_group(&mut builder);
 
         let mut child = match builder.spawn() {
             Ok(child) => child,
@@ -191,6 +214,7 @@ pub async fn up(
         eprintln!("[portpilot] detached pid={} port={} log={}", pid, lease.port, log_file.display());
         Ok(())
     } else {
+        set_process_group(&mut builder);
         let mut child = match builder.spawn() {
             Ok(child) => child,
             Err(error) => {
@@ -210,7 +234,8 @@ pub async fn up(
                 anyhow::bail!("daemon did not record child pid; child was stopped");
             }
         }
-        let status = wait_for_child(&mut child).await?;
+        let pid = child.id().ok_or_else(|| anyhow!("spawned process has no pid"))?;
+        let status = wait_for_child(pid, &mut child).await?;
         let _ = client.call(Request::ReleaseLease { lease_id: lease.lease_id }).await;
         std::process::exit(status.code().unwrap_or(1));
     }
@@ -307,27 +332,81 @@ pub async fn check(port: u16) -> Result<()> {
     Ok(())
 }
 
-/// Await child, handling Ctrl-C gracefully.
-/// First Ctrl-C → child already got SIGINT (same pgroup), give 5s to exit.
-/// Timeout → SIGKILL.
-async fn wait_for_child(child: &mut tokio::process::Child) -> Result<std::process::ExitStatus> {
-    tokio::select! {
-        res = child.wait() => Ok(res?),
-        _ = tokio::signal::ctrl_c() => {
-            eprintln!("\n[portpilot] interrupted — waiting for child…");
-            match tokio::time::timeout(Duration::from_secs(5), child.wait()).await {
-                Ok(Ok(s)) => Ok(s),
-                Ok(Err(e)) => Err(e.into()),
-                Err(_) => {
-                    eprintln!("[portpilot] child didn't exit in 5s — sending SIGKILL");
-                    let _ = child.kill().await;
-                    Ok(child.wait().await?)
+
+#[cfg(unix)]
+async fn wait_for_child(pid: u32, child: &mut tokio::process::Child) -> Result<std::process::ExitStatus> {
+    use tokio::signal::unix::{signal, SignalKind};
+    let mut sigint = signal(SignalKind::interrupt())?;
+    let mut sigterm = signal(SignalKind::terminate())?;
+    loop {
+        tokio::select! {
+            result = child.wait() => return Ok(result?),
+            _ = sigint.recv() => {
+                eprintln!("\\n[portpilot] SIGINT — forwarding to process group {pid}");
+                let _ = signal_process_group(pid, libc::SIGINT);
+                match tokio::time::timeout(Duration::from_secs(5), child.wait()).await {
+                    Ok(Ok(status)) => return Ok(status),
+                    Ok(Err(error)) => return Err(error.into()),
+                    Err(_) => {
+                        eprintln!("[portpilot] process group still running — sending SIGKILL");
+                        let _ = signal_process_group(pid, libc::SIGKILL);
+                        let _ = child.kill().await;
+                        return Ok(child.wait().await?);
+                    }
                 }
+            }
+            _ = sigterm.recv() => {
+                eprintln!("\\n[portpilot] SIGTERM — forwarding to process group {pid}");
+                let _ = signal_process_group(pid, libc::SIGTERM);
             }
         }
     }
 }
-
+#[cfg(not(unix))]
+async fn wait_for_child(_pid: u32, child: &mut tokio::process::Child) -> Result<std::process::ExitStatus> {
+    tokio::select! {
+        result = child.wait() => Ok(result?),
+        _ = tokio::signal::ctrl_c() => {
+            match tokio::time::timeout(Duration::from_secs(5), child.wait()).await {
+                Ok(Ok(status)) => Ok(status),
+                Ok(Err(error)) => Err(error.into()),
+                Err(_) => { let _ = child.kill().await; Ok(child.wait().await?) }
+            }
+        }
+    }
+}
+/// Restart recorded services. Shell-quoted argument fidelity is deferred.
+pub async fn restart(project_arg: Option<String>) -> Result<()> {
+    let client = Client::new();
+    let project = resolve_project(&client, project_arg).await?;
+    let response = client.call(Request::ListLeases).await?;
+    if !response.ok { anyhow::bail!(response.error.unwrap_or_default()); }
+    let leases: Vec<Lease> = serde_json::from_value(response.payload.unwrap())?;
+    let mine: Vec<Lease> = leases.into_iter().filter(|l| l.project_id == project.id).collect();
+    if mine.is_empty() { anyhow::bail!("no active leases for '{}' — start it with portpilot up first", project.name); }
+    let commands: Vec<(u16, String)> = mine.iter().filter_map(|lease| {
+        lease.command.clone().filter(|command| !command.trim().is_empty()).map(|command| (lease.port, command))
+    }).collect();
+    if commands.is_empty() { anyhow::bail!("no recorded commands for '{}' — cannot restart", project.name); }
+    for lease in &mine {
+        let stopped = client.call(Request::StopLease { lease_id: lease.id.clone(), force: false, wait_ms: 3000 }).await?;
+        if !stopped.ok { anyhow::bail!("could not stop port {}: {}", lease.port, stopped.error.unwrap_or_default()); }
+    }
+    let original_dir = std::env::current_dir()?;
+    std::env::set_current_dir(&project.root)?;
+    let restarted = async {
+        for (port, command) in commands {
+            let args: Vec<String> = command.split_whitespace().map(str::to_owned).collect();
+            if !args.is_empty() { up(args, true, Some(port), false).await?; }
+        }
+        Ok::<(), anyhow::Error>(())
+    }.await;
+    let restored = std::env::set_current_dir(original_dir);
+    restarted?;
+    restored?;
+    eprintln!("[portpilot] restarted '{}'", project.name);
+    Ok(())
+}
 fn fmt_health(h: Option<&Health>) -> String {
     let Some(h) = h else { return "—".into() };
     match h.status {

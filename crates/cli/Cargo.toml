@@ -17,3 +17,4 @@ clap = { version = "4", features = ["derive"] }
 ratatui.workspace = true
 crossterm.workspace = true
 dirs = "5"
+libc = "0.2"

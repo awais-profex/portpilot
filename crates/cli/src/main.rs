@@ -46,6 +46,11 @@ enum Cmd {
         #[arg(last = true, required = true)]
         command: Vec<String>,
     },
+    /// Restart recorded services for a project
+    Restart {
+        /// Project name (defaults to current directory project)
+        project: Option<String>,
+    },
     /// Stop all managed services for a project
     Down {
         /// Project name (defaults to the current directory's project)
@@ -80,6 +85,7 @@ async fn main() -> Result<()> {
         Some(Cmd::Run { command, port, write_env }) => commands::run(command, port, write_env).await,
         Some(Cmd::Up { detach, command, port, write_env }) => commands::up(command, detach, port, write_env).await,
         Some(Cmd::Down { project, force }) => commands::down(project, force).await,
+        Some(Cmd::Restart { project }) => commands::restart(project).await,
         Some(Cmd::Check { port }) => commands::check(port).await,
         Some(Cmd::Env { cmd }) => match cmd.unwrap_or(EnvCmd::Show) {
             EnvCmd::Show => commands::env_show().await,
