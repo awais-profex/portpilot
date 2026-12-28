@@ -47,7 +47,7 @@ pub fn list_running_user_units() -> anyhow::Result<Vec<(String, u32)>> {
         if !unit.ends_with(".service") || unit.starts_with("systemd-")
             || matches!(unit, "dbus.service" | "pipewire.service") { continue; }
         let pid_output = Command::new("systemctl")
-            .args(["--user", "show", unit, "-p", "MainPID", "--value"]).output()?;
+            .args(["--user", "show", "-p", "MainPID", "--value", unit]).output()?;
         if !pid_output.status.success() { continue; }
         if let Ok(pid) = String::from_utf8_lossy(&pid_output.stdout).trim().parse::<u32>() {
             if pid > 0 { units.push((unit.to_owned(), pid)); }
@@ -60,7 +60,7 @@ pub fn list_running_user_units() -> anyhow::Result<Vec<(String, u32)>> {
 pub fn show_unit(unit: &str) -> Option<SystemdInfo> {
     if unit.is_empty() || unit.starts_with('-') || unit.contains('/') { return None; }
     let output = Command::new("systemctl")
-        .args(["--user", "show", unit, "-p", "ActiveState,SubState,FragmentPath,Description"])
+        .args(["--user", "show", "-p", "ActiveState,SubState,FragmentPath,Description", unit])
         .output().ok()?;
     if !output.status.success() { return None; }
     let mut properties: HashMap<&str, String> = HashMap::new();
