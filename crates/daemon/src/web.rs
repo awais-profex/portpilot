@@ -30,6 +30,9 @@ pub async fn run(port: u16, state: Arc<SharedState>) -> Result<()> {
         .route("/api/projects", get(list_projects))
         .route("/api/events", get(sse_events))
         .route("/api/events/history", get(events_history))
+        .route("/api/tunnels", get(list_tunnels_http))
+        .route("/api/tunnels/start", post(start_tunnel_http))
+        .route("/api/tunnels/stop", post(stop_tunnel_http))
         .with_state(state);
 
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
@@ -62,9 +65,8 @@ async fn serve_ui() -> Html<&'static str> {
 async fn list_ports(State(state): State<Arc<SharedState>>) -> Json<Vec<PortEntry>> {
     let mut ports = state.ports.read().await.clone();
     let health = state.health.read().await;
-    for p in &mut ports {
-        p.health = health.get(&p.port).cloned();
-    }
+    let tunnels = state.tunnels.read().await;
+    for p in &mut ports { p.health = health.get(&p.port).cloned(); p.tunnel = tunnels.get(&p.port).cloned(); }
     Json(ports)
 }
 
@@ -78,6 +80,7 @@ async fn get_port(
     };
     let mut e = p.clone();
     e.health = state.health.read().await.get(&port).cloned();
+    e.tunnel = state.tunnels.read().await.get(&port).cloned();
     Json(e).into_response()
 }
 
@@ -146,4 +149,15 @@ async fn events_history(
         Ok(events) => Json(events).into_response(),
         Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response(),
     }
+}
+
+#[derive(serde::Deserialize)]struct StartTunnelBody{port:u16,#[serde(default)]provider:Option<String>}
+#[derive(serde::Deserialize)]struct StopTunnelBody{port:u16}
+async fn list_tunnels_http(State(state):State<Arc<SharedState>>)->Json<Vec<portpilot_core::tunnel::TunnelInfo>>{Json(state.tunnels.read().await.values().cloned().collect())}
+async fn start_tunnel_http(State(state):State<Arc<SharedState>>,Json(body):Json<StartTunnelBody>)->Response{
+ let provider=match portpilot_core::tunnel::pick_provider(body.provider.as_deref()){Ok(p)=>p,Err(e)=>return(StatusCode::BAD_REQUEST,e).into_response()};
+ match crate::tunnel::start_tunnel(Arc::clone(&state),body.port,provider).await{Ok(info)=>Json(info).into_response(),Err(e)=>(StatusCode::BAD_REQUEST,e.to_string()).into_response()}
+}
+async fn stop_tunnel_http(State(state):State<Arc<SharedState>>,Json(body):Json<StopTunnelBody>)->Response{
+ match crate::tunnel::stop_tunnel(Arc::clone(&state),body.port).await{Ok(())=>Json(serde_json::json!({"ok":true,"port":body.port})).into_response(),Err(e)=>(StatusCode::NOT_FOUND,e.to_string()).into_response()}
 }

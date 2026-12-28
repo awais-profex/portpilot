@@ -191,12 +191,15 @@ async fn enrich(state: &Arc<SharedState>, mut ports: Vec<PortEntry>) -> Vec<Port
     ports
 }
 
+async fn enrich_tunnels(state:&Arc<SharedState>,mut ports:Vec<PortEntry>)->Vec<PortEntry>{let map=state.tunnels.read().await;for p in &mut ports{p.tunnel=map.get(&p.port).cloned()}ports}
+
 async fn dispatch(req: Request, state: &Arc<SharedState>) -> Response {
     match req {
         Request::Ping => Response::ok(&"pong"),
         Request::ListPorts => {
             let ports = state.ports.read().await.clone();
             let ports = enrich(state, ports).await;
+            let ports = enrich_tunnels(state, ports).await;
             Response::ok(&ports)
         }
         Request::Whois { port } => {
@@ -205,6 +208,7 @@ async fn dispatch(req: Request, state: &Arc<SharedState>) -> Response {
                 Some(p) => {
                     let mut e = p.clone();
                     e.health = state.health.read().await.get(&port).cloned();
+                    e.tunnel = state.tunnels.read().await.get(&port).cloned();
                     Response::ok(&e)
                 }
                 None => Response::err(format!("no listener on {port}")),
@@ -431,6 +435,12 @@ async fn dispatch(req: Request, state: &Arc<SharedState>) -> Response {
             }
             Response::ok(&h)
         }
+        Request::StartTunnel { port, provider } => {
+            let provider=match portpilot_core::tunnel::pick_provider(provider.as_deref()){Ok(p)=>p,Err(e)=>return Response::err(e)};
+            match crate::tunnel::start_tunnel(Arc::clone(state),port,provider).await{Ok(info)=>Response::ok(&info),Err(e)=>Response::err(e.to_string())}
+        }
+        Request::StopTunnel { port } => match crate::tunnel::stop_tunnel(Arc::clone(state),port).await{Ok(())=>Response::ok(&"stopped"),Err(e)=>Response::err(e.to_string())},
+        Request::ListTunnels => {let list:Vec<portpilot_core::tunnel::TunnelInfo>=state.tunnels.read().await.values().cloned().collect();Response::ok(&list)}
         Request::Subscribe => Response::err("handled in stream"),
     }
 }
