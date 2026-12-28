@@ -342,7 +342,7 @@ async fn wait_for_child(pid: u32, child: &mut tokio::process::Child) -> Result<s
         tokio::select! {
             result = child.wait() => return Ok(result?),
             _ = sigint.recv() => {
-                eprintln!("\\n[portpilot] SIGINT — forwarding to process group {pid}");
+                eprintln!("\n[portpilot] SIGINT — forwarding to process group {pid}");
                 let _ = signal_process_group(pid, libc::SIGINT);
                 match tokio::time::timeout(Duration::from_secs(5), child.wait()).await {
                     Ok(Ok(status)) => return Ok(status),
@@ -356,7 +356,7 @@ async fn wait_for_child(pid: u32, child: &mut tokio::process::Child) -> Result<s
                 }
             }
             _ = sigterm.recv() => {
-                eprintln!("\\n[portpilot] SIGTERM — forwarding to process group {pid}");
+                eprintln!("\n[portpilot] SIGTERM — forwarding to process group {pid}");
                 let _ = signal_process_group(pid, libc::SIGTERM);
             }
         }
