@@ -267,63 +267,177 @@ pub async fn up(
     }
 }
 
-/// Stop every managed lease belonging to a project.
+
+fn has_compose_file(dir: &str) -> bool {
+    const FILES: &[&str] = &["docker-compose.yml", "docker-compose.yaml", "compose.yml", "compose.yaml"];
+    let path = std::path::Path::new(dir);
+    FILES.iter().any(|file| path.join(file).is_file())
+}
+
+async fn find_docker_project_by_wd(client: &Client, working_dir: &str) -> Option<(String, String)> {
+    let response = client.call(Request::ListPorts).await.ok()?;
+    if !response.ok { return None; }
+    let ports: Vec<PortEntry> = serde_json::from_value(response.payload?).ok()?;
+    ports.into_iter().find_map(|port| {
+        let docker = port.docker?;
+        if docker.working_dir.as_deref() == Some(working_dir) {
+            Some((docker.compose_project?, docker.working_dir?))
+        } else { None }
+    })
+}
+
+/// Stop native leases and any matching Docker Compose project.
+
 pub async fn down(project_arg: Option<String>, force: bool) -> Result<()> {
     let client = Client::new();
-    let project = resolve_project(&client, project_arg).await?;
-    eprintln!("[portpilot] stopping project '{}'", project.name);
-    let resp = client.call(Request::ListLeases).await?;
-    if !resp.ok {
-        anyhow::bail!(resp.error.unwrap_or_default());
-    }
-    let leases: Vec<Lease> = serde_json::from_value(resp.payload.unwrap())?;
-    let mine: Vec<Lease> = leases.into_iter().filter(|l| l.project_id == project.id).collect();
-    if mine.is_empty() {
-        eprintln!("[portpilot] no active leases");
-        return Ok(());
-    }
+    let registry_project = resolve_project(&client, project_arg.clone()).await.ok();
+    let cwd = std::env::current_dir()?;
+    let cwd_string = cwd.to_string_lossy().to_string();
+    let cwd_project = project_for_path(&cwd);
+    let docker_from_cwd = find_docker_project_by_wd(&client, &cwd_string).await;
+
+    let name = if let Some(explicit) = project_arg.clone() {
+        explicit
+    } else if let Some((docker_name, _)) = &docker_from_cwd {
+        docker_name.clone()
+    } else if let Some(project) = &registry_project {
+        project.name.clone()
+    } else if let Some(project) = &cwd_project {
+        project.name.clone()
+    } else {
+        anyhow::bail!("cannot determine project name — pass it explicitly or run from a project directory");
+    };
+
+    eprintln!("[portpilot] stopping project '{}'", name);
+    let mut did_something = false;
     let mut failed = false;
-    for lease in &mine {
-        eprintln!("  - port {} (pid {:?})", lease.port, lease.pid);
-        match client.call(Request::StopLease {
-            lease_id: lease.id.clone(),
-            force,
-            wait_ms: 3000,
-        }).await {
-            Ok(response) if response.ok => eprintln!("    {}", response.payload.unwrap_or_default()),
-            Ok(response) => {
-                failed = true;
-                eprintln!("    ! {}", response.error.unwrap_or_default());
+
+    // Native leases are handled independently so a Compose failure never skips them.
+    if let Some(project) = &registry_project {
+        match client.call(Request::ListLeases).await {
+            Ok(response) if response.ok => {
+                let leases: Vec<Lease> = serde_json::from_value(response.payload.unwrap_or_default())?;
+                for lease in leases.into_iter().filter(|lease| lease.project_id == project.id) {
+                    did_something = true;
+                    eprintln!("  stopping lease port {} (pid {:?})", lease.port, lease.pid);
+                    match client.call(Request::StopLease {
+                        lease_id: lease.id, force, wait_ms: 3000,
+                    }).await {
+                        Ok(result) if result.ok => eprintln!("    ✓ {}", result.payload.unwrap_or_default()),
+                        Ok(result) => { failed = true; eprintln!("    ! {}", result.error.unwrap_or_default()); }
+                        Err(error) => { failed = true; eprintln!("    ! {error}"); }
+                    }
+                }
             }
-            Err(e) => {
-                failed = true;
-                eprintln!("    ! {e}");
+            Ok(response) => { failed = true; eprintln!("  ! lease lookup: {}", response.error.unwrap_or_default()); }
+            Err(error) => { failed = true; eprintln!("  ! lease lookup: {error}"); }
+        }
+    }
+
+    // Match Docker Compose by its actual compose project label, not registry IDs.
+    let mut docker_stopped = false;
+    match client.call(Request::ListPorts).await {
+        Ok(response) if response.ok => {
+            let ports: Vec<PortEntry> = serde_json::from_value(response.payload.unwrap_or_default())?;
+            let matches: Vec<&PortEntry> = ports.iter().filter(|port| {
+                port.docker.as_ref().and_then(|info| info.compose_project.as_deref()) == Some(name.as_str())
+            }).collect();
+            if !matches.is_empty() {
+                did_something = true;
+                let working_dir = matches.iter().find_map(|port| port.docker.as_ref()?.working_dir.clone())
+                    .or_else(|| registry_project.as_ref().map(|project| project.root.clone()))
+                    .unwrap_or_default();
+                eprintln!("  stopping docker compose '{}' ({} published port(s))", name, matches.len());
+                match client.call(Request::StopDockerCompose { project_name: name.clone(), working_dir }).await {
+                    Ok(result) if result.ok => {
+                        eprintln!("    ✓ {}", result.payload.unwrap_or_default());
+                        docker_stopped = true;
+                    }
+                    Ok(result) => { failed = true; eprintln!("    ! {}", result.error.unwrap_or_default()); }
+                    Err(error) => { failed = true; eprintln!("    ! rpc error: {error}"); }
+                }
+            }
+        }
+        Ok(response) => { failed = true; eprintln!("  ! port lookup: {}", response.error.unwrap_or_default()); }
+        Err(error) => { failed = true; eprintln!("  ! port lookup: {error}"); }
+    }
+
+    // Covers a daemon restart before the Docker scanner's first refresh.
+    if !docker_stopped {
+        let root = registry_project.as_ref().map(|project| project.root.as_str())
+            .or_else(|| cwd_project.as_ref().map(|project| project.root.as_str()));
+        if let Some(root) = root {
+            if has_compose_file(root) {
+                did_something = true;
+                eprintln!("  trying docker compose down in {root} (scanner may not have refreshed yet)");
+                match client.call(Request::StopDockerCompose {
+                    project_name: name.clone(), working_dir: root.to_string(),
+                }).await {
+                    Ok(result) if result.ok => eprintln!("    ✓ {}", result.payload.unwrap_or_default()),
+                    Ok(result) => { failed = true; eprintln!("    ! {}", result.error.unwrap_or_default()); }
+                    Err(error) => { failed = true; eprintln!("    ! rpc error: {error}"); }
+                }
             }
         }
     }
-    if failed {
-        anyhow::bail!("one or more services could not be stopped");
+
+    if !did_something {
+        eprintln!("[portpilot] nothing to stop for '{}'", name);
+    } else if !failed {
+        eprintln!("[portpilot] done");
     }
-    eprintln!("[portpilot] done");
+    if failed { anyhow::bail!("one or more services could not be stopped"); }
     Ok(())
 }
 
 async fn resolve_project(client: &Client, arg: Option<String>) -> Result<Project> {
-    let resp = client.call(Request::ListProjects).await?;
-    if !resp.ok {
-        anyhow::bail!(resp.error.unwrap_or_default());
-    }
-    let projects: Vec<Project> = serde_json::from_value(resp.payload.unwrap())?;
+    let response = client.call(Request::ListProjects).await?;
+    if !response.ok { anyhow::bail!(response.error.unwrap_or_default()); }
+    let projects: Vec<Project> = serde_json::from_value(response.payload.unwrap_or_default())?;
+
     if let Some(name) = arg {
-        projects.into_iter().find(|p| p.name == name)
-            .ok_or_else(|| anyhow!("project '{}' not found", name))
-    } else {
-        let cwd = std::env::current_dir()?;
-        let local = project_for_path(&cwd)
-            .ok_or_else(|| anyhow!("no project marker above {} (or pass project name)", cwd.display()))?;
-        projects.into_iter().find(|p| p.id == local.id)
-            .ok_or_else(|| anyhow!("project '{}' not registered yet — run portpilot up once", local.name))
+        if let Some(project) = projects.iter().find(|project| project.name == name) {
+            return Ok(project.clone());
+        }
+        let ports_response = client.call(Request::ListPorts).await?;
+        if ports_response.ok {
+            let ports: Vec<PortEntry> = serde_json::from_value(ports_response.payload.unwrap_or_default())?;
+            for port in ports {
+                if let Some(info) = port.docker {
+                    if info.compose_project.as_deref() == Some(name.as_str()) {
+                        return Ok(Project {
+                            id: port.project.map(|project| project.id).unwrap_or_else(|| format!("docker:{name}")),
+                            name: name.clone(),
+                            root: info.working_dir.unwrap_or_default(),
+                            expected_ports: vec![],
+                            last_command: None,
+                            created_at: chrono::Utc::now(),
+                        });
+                    }
+                }
+            }
+        }
+        anyhow::bail!("project '{}' not found", name);
     }
+
+    let cwd = std::env::current_dir()?;
+    let local = project_for_path(&cwd).ok_or_else(|| anyhow!(
+        "no project marker above {} (or pass project name)", cwd.display()
+    ))?;
+    if let Some(project) = projects.iter().find(|project| project.id == local.id || project.root == local.root) {
+        return Ok(project.clone());
+    }
+    if let Some((docker_name, working_dir)) = find_docker_project_by_wd(client, &local.root).await {
+        return Ok(Project {
+            id: format!("docker:{}", portpilot_core::project::stable_id(&format!("{}:{}", working_dir, docker_name))),
+            name: docker_name,
+            root: working_dir,
+            expected_ports: vec![],
+            last_command: None,
+            created_at: chrono::Utc::now(),
+        });
+    }
+    anyhow::bail!("project '{}' not registered yet — run portpilot up once", local.name)
 }
 
 /// Show how the current project's preferred port is resolved.
