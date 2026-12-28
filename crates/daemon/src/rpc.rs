@@ -17,6 +17,7 @@ pub enum Request {
     },
     RecordLeasePid { lease_id: String, pid: u32 },
     StopLease { lease_id: String, force: bool, wait_ms: u64 },
+    StopDockerCompose { project_name: String, working_dir: String },
     ReleaseLease { lease_id: String },
     ListLeases,
     ListEvents { limit: usize },

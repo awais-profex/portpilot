@@ -49,11 +49,15 @@ pub async fn watch_loop(state: Arc<SharedState>, interval_ms: u64) {
                         entry.process_name = info.container_name.clone();
                         entry.protocol = info.protocol.clone();
                         if let (Some(wd), Some(project_name)) = (&info.working_dir, &info.compose_project) {
-                            entry.project = Some(portpilot_core::model::ProjectRef {
-                                id: format!("docker:{}", stable_id(wd)),
+                            let project = portpilot_core::model::ProjectRef {
+                                id: format!("docker:{}", stable_id(&format!("{}:{}", wd, project_name))),
                                 name: project_name.clone(),
                                 root: wd.clone(),
-                            });
+                            };
+                            if let Err(error) = state.registry.ensure_project(&project) {
+                                tracing::debug!("registry docker project: {error}");
+                            }
+                            entry.project = Some(project);
                         }
                         entry.docker = Some(info.clone());
                     }
@@ -61,11 +65,17 @@ pub async fn watch_loop(state: Arc<SharedState>, interval_ms: u64) {
                 for (port, info) in &docker_map {
                     if present.insert(*port) {
                         let project = match (&info.working_dir, &info.compose_project) {
-                            (Some(wd), Some(project_name)) => Some(portpilot_core::model::ProjectRef {
-                                id: format!("docker:{}", stable_id(wd)),
-                                name: project_name.clone(),
-                                root: wd.clone(),
-                            }),
+                            (Some(wd), Some(project_name)) => {
+                                let project = portpilot_core::model::ProjectRef {
+                                    id: format!("docker:{}", stable_id(&format!("{}:{}", wd, project_name))),
+                                    name: project_name.clone(),
+                                    root: wd.clone(),
+                                };
+                                if let Err(error) = state.registry.ensure_project(&project) {
+                                    tracing::debug!("registry docker project: {error}");
+                                }
+                                Some(project)
+                            },
                             _ => None,
                         };
                         entries.push(portpilot_core::model::PortEntry {

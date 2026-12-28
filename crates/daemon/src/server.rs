@@ -20,6 +20,45 @@ fn kill_group_or_pid(pid: u32, signal: i32) -> i32 {
 #[cfg(not(unix))]
 fn kill_group_or_pid(_pid: u32, _signal: i32) -> i32 { -1 }
 
+
+async fn stop_docker_compose(project_name: &str, working_dir: &str) -> anyhow::Result<String> {
+    use std::path::Path;
+    use tokio::process::Command;
+    if working_dir.trim().is_empty() { anyhow::bail!("working_dir is required for docker compose down"); }
+    if !Path::new(working_dir).is_dir() { anyhow::bail!("working_dir does not exist: {working_dir}"); }
+    let config = discover_compose_config(project_name).await;
+    let mut command = Command::new("docker");
+    if let Some(file) = config {
+        command.args(["compose", "-f", &file, "-p", project_name, "down"]);
+    } else {
+        command.args(["compose", "--project-directory", working_dir, "-p", project_name, "down"]);
+    }
+    let output = command.output().await?;
+    if output.status.success() {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        if stdout.trim().is_empty() { Ok(format!("stopped docker compose project '{project_name}'")) }
+        else { Ok(format!("docker compose: {}", stdout.trim())) }
+    } else {
+        anyhow::bail!("docker compose down failed: {}", String::from_utf8_lossy(&output.stderr).trim())
+    }
+}
+
+async fn discover_compose_config(project_name: &str) -> Option<String> {
+    use tokio::process::Command;
+    let output = Command::new("docker").args(["compose", "ls", "--format", "json"]).output().await.ok()?;
+    if !output.status.success() { return None; }
+    let entries: Vec<serde_json::Value> = serde_json::from_slice(&output.stdout).ok()?;
+    for entry in entries {
+        if entry.get("Name").and_then(|value| value.as_str()) == Some(project_name) {
+            if let Some(files) = entry.get("ConfigFiles").and_then(|value| value.as_str()) {
+                let first = files.split(',').next().unwrap_or("").trim();
+                if !first.is_empty() { return Some(first.to_string()); }
+            }
+        }
+    }
+    None
+}
+
 pub async fn run(socket_path: &str, state: Arc<SharedState>) -> Result<()> {
     let _ = std::fs::remove_file(socket_path);
     let listener = UnixListener::bind(socket_path)?;
@@ -233,6 +272,12 @@ async fn dispatch(req: Request, state: &Arc<SharedState>) -> Response {
                     Response::ok(&"released")
                 }
                 Err(e) => Response::err(e.to_string()),
+            }
+        }
+        Request::StopDockerCompose { project_name, working_dir } => {
+            match stop_docker_compose(&project_name, &working_dir).await {
+                Ok(message) => Response::ok(&message),
+                Err(error) => Response::err(error.to_string()),
             }
         }
         Request::ListEvents { limit } => match state.event_log.read_recent(limit.min(1000)) {

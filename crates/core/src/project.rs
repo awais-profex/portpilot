@@ -4,7 +4,7 @@ use std::path::Path;
 
 /// Walk up from cwd looking for a project marker.
 /// Layer 2 can extend this with docker-compose.yml, Cargo.toml etc.
-const MARKERS: &[&str] = &[".git", "package.json", "Cargo.toml", "pyproject.toml", "go.mod"];
+const MARKERS: &[&str] = &[".git", "package.json", "Cargo.toml", "pyproject.toml", "go.mod", "docker-compose.yml", "docker-compose.yaml", "compose.yml", "compose.yaml"];
 
 pub fn project_for_path(path: &Path) -> Option<ProjectRef> {
     let root = find_project_root(path)?;
