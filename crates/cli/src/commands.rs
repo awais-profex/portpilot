@@ -1,6 +1,7 @@
 use crate::client::{Client, rpc::{KillSignal, Request}};
 use portpilot_core::health::{Health, HealthStatus};
 use portpilot_core::model::{Lease, LeaseInfo, Project, ProjectRef};
+use portpilot_core::env_file::{resolve_preferred_port, write_env_port};
 use portpilot_core::project::project_for_path;
 use anyhow::{anyhow, Result};
 use tokio::process::Command;
@@ -52,78 +53,109 @@ pub async fn kill(port: u16, force: bool) -> Result<()> {
 }
 
 /// `portpilot run -- <command>` — auto-assign a port, inject it via env, spawn the command.
-pub async fn run(cmd: Vec<String>) -> Result<()> {
+fn resolve_preferred(project: &ProjectRef, cli_override: Option<u16>) -> Option<(u16, &'static str)> {
+    if let Some(port) = cli_override {
+        if port > 0 {
+            return Some((port, "--port flag"));
+        }
+    }
+    resolve_preferred_port(std::path::Path::new(&project.root))
+}
+
+/// `portpilot run -- <command>` — assign a port and run a foreground command.
+pub async fn run(cmd: Vec<String>, port_override: Option<u16>, write_env: bool) -> Result<()> {
     if cmd.is_empty() {
-        anyhow::bail!("usage: portpilot run -- <command>");
+        anyhow::bail!("usage: portpilot run [--port N] [--write-env] -- <command>");
     }
 
     let cwd = std::env::current_dir()?;
-    let project: ProjectRef = project_for_path(&cwd)
-        .ok_or_else(|| anyhow!("no project marker (.git, package.json, Cargo.toml, …) above {}", cwd.display()))?;
+    let project = project_for_path(&cwd)
+        .ok_or_else(|| anyhow!("no project marker above {}", cwd.display()))?;
+    let preferred = resolve_preferred(&project, port_override);
+    if let Some((port, source)) = &preferred {
+        eprintln!("[portpilot] preferred port {} (from {})", port, source);
+    }
 
     let client = Client::new();
-
-    // 1. Ask daemon for a port
-    let resp = client
-        .call(Request::AssignPort {
-            project: project.clone(),
-            preferred: None,
-            command: None,
-        })
-        .await?;
+    let resp = client.call(Request::AssignPort {
+        project: project.clone(),
+        preferred: preferred.as_ref().map(|(port, _)| *port),
+        command: Some(cmd.join(" ")),
+    }).await?;
     if !resp.ok {
         anyhow::bail!("assign failed: {}", resp.error.unwrap_or_default());
     }
     let lease: LeaseInfo = serde_json::from_value(resp.payload.unwrap())?;
+    if let Some(warning) = &lease.warning {
+        eprintln!("[portpilot] ⚠ {warning}");
+    }
+
+    if write_env {
+        let env_path = std::path::Path::new(&project.root).join(".env");
+        write_env_port(&env_path, lease.port)?;
+        eprintln!("[portpilot] wrote PORT={} to {}", lease.port, env_path.display());
+    }
 
     eprintln!("[portpilot] project={} port={} lease={}", project.name, lease.port, lease.lease_id);
     eprintln!("[portpilot] running: {}", cmd.join(" "));
-
-    // 2. Spawn child with injected env
     let mut child = Command::new(&cmd[0])
         .args(&cmd[1..])
+        .current_dir(&cwd)
         .env("PORT", lease.port.to_string())
         .env("PORTPILOT_PORT", lease.port.to_string())
         .env("PORTPILOT_PROJECT", &project.name)
         .env("PORTPILOT_LEASE", &lease.lease_id)
         .spawn()?;
 
-    // 3. Wait for child exit — graceful Ctrl-C, escalate to SIGKILL on second Ctrl-C or 5s timeout
     let status = wait_for_child(&mut child).await?;
-
-    // 4. Best-effort lease release. If we crash before this, daemon's reaper handles it
-    //    (either via pending-TTL or via port-close detection).
     let _ = client.call(Request::ReleaseLease { lease_id: lease.lease_id }).await;
-
     eprintln!("[portpilot] child exited with {:?}", status.code());
     std::process::exit(status.code().unwrap_or(1));
 }
 
-
 /// Start a managed service and assign its PORT environment variable.
-pub async fn up(cmd: Vec<String>, detach: bool) -> Result<()> {
+pub async fn up(
+    cmd: Vec<String>,
+    detach: bool,
+    port_override: Option<u16>,
+    write_env: bool,
+) -> Result<()> {
     if cmd.is_empty() {
-        anyhow::bail!("usage: portpilot up [-d] -- <command>");
+        anyhow::bail!("usage: portpilot up [-d] [--port N] [--write-env] -- <command>");
     }
     let cwd = std::env::current_dir()?;
     let project = project_for_path(&cwd)
         .ok_or_else(|| anyhow!("no project marker above {}", cwd.display()))?;
+    let preferred = resolve_preferred(&project, port_override);
+    if let Some((port, source)) = &preferred {
+        eprintln!("[portpilot] preferred port {} (from {})", port, source);
+    }
+
     let client = Client::new();
     let command_str = cmd.join(" ");
     let resp = client.call(Request::AssignPort {
         project: project.clone(),
-        preferred: None,
+        preferred: preferred.as_ref().map(|(port, _)| *port),
         command: Some(command_str),
     }).await?;
     if !resp.ok {
         anyhow::bail!("assign failed: {}", resp.error.unwrap_or_default());
     }
     let lease: LeaseInfo = serde_json::from_value(resp.payload.unwrap())?;
-    eprintln!("[portpilot] project={} port={} lease={}", project.name, lease.port, lease.lease_id);
+    if let Some(warning) = &lease.warning {
+        eprintln!("[portpilot] ⚠ {warning}");
+    }
 
+    if write_env {
+        let env_path = std::path::Path::new(&project.root).join(".env");
+        write_env_port(&env_path, lease.port)?;
+        eprintln!("[portpilot] wrote PORT={} to {}", lease.port, env_path.display());
+    }
+
+    eprintln!("[portpilot] project={} port={} lease={}", project.name, lease.port, lease.lease_id);
     let mut builder = Command::new(&cmd[0]);
-    builder.args(&cmd[1..])
-        .current_dir(&cwd)
+    builder.current_dir(&cwd)
+        .args(&cmd[1..])
         .env("PORT", lease.port.to_string())
         .env("PORTPILOT_PORT", lease.port.to_string())
         .env("PORTPILOT_PROJECT", &project.name)
@@ -136,15 +168,19 @@ pub async fn up(cmd: Vec<String>, detach: bool) -> Result<()> {
         let out = std::fs::File::create(&log_file)?;
         let err = out.try_clone()?;
         builder.stdout(out).stderr(err).stdin(std::process::Stdio::null());
+
         let mut child = match builder.spawn() {
             Ok(child) => child,
-            Err(e) => {
+            Err(error) => {
                 let _ = client.call(Request::ReleaseLease { lease_id: lease.lease_id }).await;
-                return Err(e.into());
+                return Err(error.into());
             }
         };
         let pid = child.id().ok_or_else(|| anyhow!("spawned process has no pid"))?;
-        let recorded = client.call(Request::RecordLeasePid { lease_id: lease.lease_id.clone(), pid }).await;
+        let recorded = client.call(Request::RecordLeasePid {
+            lease_id: lease.lease_id.clone(),
+            pid,
+        }).await;
         if !matches!(recorded, Ok(ref response) if response.ok) {
             let _ = child.start_kill();
             let _ = child.wait().await;
@@ -157,13 +193,16 @@ pub async fn up(cmd: Vec<String>, detach: bool) -> Result<()> {
     } else {
         let mut child = match builder.spawn() {
             Ok(child) => child,
-            Err(e) => {
+            Err(error) => {
                 let _ = client.call(Request::ReleaseLease { lease_id: lease.lease_id }).await;
-                return Err(e.into());
+                return Err(error.into());
             }
         };
         if let Some(pid) = child.id() {
-            let recorded = client.call(Request::RecordLeasePid { lease_id: lease.lease_id.clone(), pid }).await;
+            let recorded = client.call(Request::RecordLeasePid {
+                lease_id: lease.lease_id.clone(),
+                pid,
+            }).await;
             if !matches!(recorded, Ok(ref response) if response.ok) {
                 let _ = child.start_kill();
                 let _ = child.wait().await;
@@ -234,6 +273,28 @@ async fn resolve_project(client: &Client, arg: Option<String>) -> Result<Project
         projects.into_iter().find(|p| p.id == local.id)
             .ok_or_else(|| anyhow!("project '{}' not registered yet — run portpilot up once", local.name))
     }
+}
+
+/// Show how the current project's preferred port is resolved.
+pub async fn env_show() -> Result<()> {
+    let cwd = std::env::current_dir()?;
+    let project = project_for_path(&cwd)
+        .ok_or_else(|| anyhow!("no project marker above {}", cwd.display()))?;
+    println!("project:        {}", project.name);
+    println!("root:           {}", project.root);
+
+    let root = std::path::Path::new(&project.root);
+    match resolve_preferred_port(root) {
+        Some((port, source)) => println!("preferred port: {port} (from {source})"),
+        None => println!("preferred port: (none) — will use range 41000–41099"),
+    }
+    if root.join(".env.local").exists() {
+        println!(".env.local:     present");
+    }
+    if root.join(".env").exists() {
+        println!(".env:           present");
+    }
+    Ok(())
 }
 
 /// `portpilot check <port>` — on-demand health probe.

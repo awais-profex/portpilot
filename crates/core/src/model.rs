@@ -70,6 +70,9 @@ pub struct LeaseInfo {
     pub lease_id: String,
     pub port: u16,
     pub project_id: String,
+    /// Set when a preferred port could not be assigned.
+    #[serde(default)]
+    pub warning: Option<String>,
 }
 
 /// Events broadcast by daemon (TUI + future WebSocket clients subscribe).

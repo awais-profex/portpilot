@@ -22,6 +22,12 @@ enum Cmd {
     Kill { port: u16, #[arg(short, long)] force: bool },
     /// Run a command with an auto-assigned port
     Run {
+        /// Explicit preferred port (overrides environment and .env files)
+        #[arg(long)]
+        port: Option<u16>,
+        /// Write the assigned port back to the project's .env file
+        #[arg(long)]
+        write_env: bool,
         /// Command to run (use `--` to separate)
         #[arg(last = true, required = true)]
         command: Vec<String>,
@@ -31,6 +37,12 @@ enum Cmd {
         /// Run in background and print pid/port
         #[arg(short, long)]
         detach: bool,
+        /// Explicit preferred port
+        #[arg(long)]
+        port: Option<u16>,
+        /// Write the assigned port back to the project's .env file
+        #[arg(long)]
+        write_env: bool,
         #[arg(last = true, required = true)]
         command: Vec<String>,
     },
@@ -44,8 +56,18 @@ enum Cmd {
     },
     /// Probe a port's health on demand
     Check { port: u16 },
+    /// Inspect preferred-port resolution for the current project
+    Env {
+        #[command(subcommand)]
+        cmd: Option<EnvCmd>,
+    },
     /// Interactive TUI (default)
     Tui,
+}
+
+#[derive(Subcommand)]
+enum EnvCmd {
+    Show,
 }
 
 #[tokio::main]
@@ -55,10 +77,13 @@ async fn main() -> Result<()> {
         Some(Cmd::List { port }) => commands::list(port).await,
         Some(Cmd::Whois { port }) => commands::whois(port).await,
         Some(Cmd::Kill { port, force }) => commands::kill(port, force).await,
-        Some(Cmd::Run { command }) => commands::run(command).await,
-        Some(Cmd::Up { detach, command }) => commands::up(command, detach).await,
+        Some(Cmd::Run { command, port, write_env }) => commands::run(command, port, write_env).await,
+        Some(Cmd::Up { detach, command, port, write_env }) => commands::up(command, detach, port, write_env).await,
         Some(Cmd::Down { project, force }) => commands::down(project, force).await,
         Some(Cmd::Check { port }) => commands::check(port).await,
+        Some(Cmd::Env { cmd }) => match cmd.unwrap_or(EnvCmd::Show) {
+            EnvCmd::Show => commands::env_show().await,
+        },
         Some(Cmd::Tui) | None => tui::run().await,
     }
 }

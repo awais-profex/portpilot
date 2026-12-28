@@ -62,10 +62,18 @@ pub fn assign_port(
             )
         })?;
 
+    let warning = match preferred {
+        Some(pref) if pref != port => Some(format!(
+            "requested port {pref} unavailable (in use or already leased), assigned {port}"
+        )),
+        _ => None,
+    };
+
     let lease = registry.create_lease(&project.id, port, ttl_secs, command)?;
     Ok(LeaseInfo {
         lease_id: lease.id,
         port,
         project_id: project.id.clone(),
+        warning,
     })
 }
