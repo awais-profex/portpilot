@@ -11,7 +11,7 @@ pub async fn start_tunnel(state:Arc<SharedState>,port:u16,provider:TunnelProvide
  let local=format!("http://127.0.0.1:{port}");let mut cmd=Command::new(provider.binary());
  match provider{TunnelProvider::Cloudflared=>{cmd.args(["tunnel","--url",&local,"--no-autoupdate"]);},TunnelProvider::Ngrok=>{cmd.args(["http",&port.to_string()]);}}
  cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).stdin(Stdio::null());
- #[cfg(unix)]{use std::os::unix::process::CommandExt;unsafe{cmd.as_std_mut().pre_exec(||{if libc::setpgid(0,0)==-1{return Err(std::io::Error::last_os_error())}#[cfg(target_os="linux")]if libc::prctl(libc::PR_SET_PDEATHSIG,libc::SIGTERM)==-1{return Err(std::io::Error::last_os_error())}Ok(())});}}
+ #[cfg(unix)]{use std::os::unix::process::CommandExt;unsafe{cmd.as_std_mut().pre_exec(||{if libc::setpgid(0,0)==-1{return Err(std::io::Error::last_os_error())}#[cfg(target_os="linux")]if libc::prctl(libc::PR_SET_PDEATHSIG,libc::SIGTERM as libc::c_ulong)==-1{return Err(std::io::Error::last_os_error())}Ok(())});}}
  let mut child=cmd.spawn()?;let pid=child.id().ok_or_else(||anyhow::anyhow!("tunnel process has no pid"))?;
  let(tx,mut rx)=mpsc::channel::<String>(128);
  if let Some(out)=child.stdout.take(){let tx=tx.clone();tokio::spawn(async move{let mut lines=BufReader::new(out).lines();while let Ok(Some(line))=lines.next_line().await{if tx.send(line).await.is_err(){break}}});}

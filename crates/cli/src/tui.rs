@@ -69,7 +69,7 @@ async fn inner_loop(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> Re
                         HealthStatus::Unknown => ("?".into(), Style::default().fg(Color::DarkGray)),
                     },
                 };
-                let (tunnel_text,tunnel_style)=match p.tunnel.as_ref(){Some(t)=>(format!("🌐 {}",t.provider.as_str()),Style::default().fg(Color::Cyan)),None=>("—".to_string(),Style::default().fg(Color::DarkGray))};
+                let (tunnel_text,tunnel_style)=match p.tunnel.as_ref(){Some(t)=>(format!("🌐 {}",t.public_url),Style::default().fg(Color::Cyan)),None=>("—".to_string(),Style::default().fg(Color::DarkGray))};
                 Row::new(vec![
                     Cell::from(p.port.to_string()),
                     Cell::from(p.process_name.clone()),
@@ -87,7 +87,7 @@ async fn inner_loop(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> Re
                     Constraint::Length(8),
                     Constraint::Length(20),
                     Constraint::Length(8),
-                    Constraint::Length(14),
+                    Constraint::Length(42),
                 ],
             )
             .header(Row::new(vec!["PORT", "PROCESS", "PID", "PROJECT", "HEALTH", "TUNNEL"])

@@ -148,7 +148,7 @@ function render() {
     if (isFresh) fresh.delete(k);
     return `<tr${isFresh ? ' class="flash"' : ''}>
       <td class="port">${p.port}</td>
-      <td>${esc(p.process_name)}${p.tunnel ? '<a class="tunnel-link" href="' + esc(p.tunnel.public_url) + '" target="_blank" rel="noopener"> 🌐</a>' : ''}${p.docker ? ` <span class="docker-badge" title="${esc(p.docker.image)}${p.docker.compose_service ? ' · ' + esc(p.docker.compose_service) : ''}">DOCKER</span>` : ''}${p.systemd ? ` <span class="systemd-badge" title="${esc(p.systemd.unit)}">SYSTEMD</span>` : ''}${p.orphan ? ' <span class="orphan-badge">ORPHAN</span>' : ''}</td>
+      <td>${esc(p.process_name)}${p.docker ? ` <span class="docker-badge" title="${esc(p.docker.image)}${p.docker.compose_service ? ' · ' + esc(p.docker.compose_service) : ''}">DOCKER</span>` : ''}${p.systemd ? ` <span class="systemd-badge" title="${esc(p.systemd.unit)}">SYSTEMD</span>` : ''}${p.orphan ? ' <span class="orphan-badge">ORPHAN</span>' : ''}</td>
       <td class="pid">${p.pid ?? '—'}</td>
       <td class="project">${esc(p.project?.name ?? '—')}</td>
       <td class="bind">${esc(String(p.bind_addr))}</td>
