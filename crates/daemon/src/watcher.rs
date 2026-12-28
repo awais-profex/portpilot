@@ -95,6 +95,7 @@ pub async fn watch_loop(state: Arc<SharedState>, interval_ms: u64) {
                             orphan: false,
                             docker: Some(info.clone()),
                             systemd: None,
+                            tunnel: None,
                         });
                     }
                 }

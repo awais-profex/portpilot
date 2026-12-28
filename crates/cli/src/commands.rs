@@ -725,8 +725,6 @@ pub async fn down(project_arg: Option<String>, force: bool) -> Result<()> {
             Ok(response) => { failed = true; eprintln!("  ! lease lookup: {}", response.error.unwrap_or_default()); }
             Err(error) => { failed = true; eprintln!("  ! lease lookup: {error}"); }
         }
-    }
-
         for tunnel in tunnels_before.into_iter().filter(|t| project_ports.contains(&t.port)) {
             eprintln!("  stopping tunnel on port {} ({})", tunnel.port, tunnel.public_url);
             let _ = client.call(Request::StopTunnel { port: tunnel.port }).await;
