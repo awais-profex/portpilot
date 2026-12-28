@@ -1,6 +1,7 @@
 use crate::client::{Client, rpc::{KillSignal, Request}};
 use portpilot_core::health::{Health, HealthStatus};
 use portpilot_core::model::{Event, Lease, LeaseInfo, PortEntry, Project, ProjectRef};
+use portpilot_core::docker::DockerInfo;
 use portpilot_core::events::LoggedEvent;
 use portpilot_core::env_file::{resolve_preferred_port, write_env_port};
 use portpilot_core::project::project_for_path;
@@ -78,6 +79,46 @@ pub async fn docker() -> Result<()> {
             fmt_health(port.health.as_ref()));
     }
     Ok(())
+}
+
+
+/// Stop a Docker container by name or published host port.
+pub async fn docker_stop(arg: String, force: bool) -> Result<()> {
+    let client = Client::new();
+    let container_name = resolve_container(&client, &arg).await?;
+    let response = client.call(Request::StopDockerContainer {
+        name: container_name.clone(),
+        force,
+    }).await?;
+    if response.ok {
+        let message = response.payload
+            .and_then(|value| value.as_str().map(str::to_owned))
+            .unwrap_or_else(|| format!("stopped container '{container_name}'"));
+        eprintln!("[portpilot] {message}");
+        Ok(())
+    } else {
+        anyhow::bail!("{}", response.error.unwrap_or_default())
+    }
+}
+
+async fn resolve_container(client: &Client, arg: &str) -> Result<String> {
+    if let Ok(port) = arg.parse::<u16>() {
+        if let Ok(response) = client.call(Request::ListPorts).await {
+            if response.ok {
+                if let Some(payload) = response.payload {
+                    if let Ok(ports) = serde_json::from_value::<Vec<PortEntry>>(payload) {
+                        if let Some(info) = ports.iter()
+                            .find(|entry| entry.port == port)
+                            .and_then(|entry| entry.docker.as_ref())
+                        {
+                            return Ok(info.container_name.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(arg.to_owned())
 }
 
 pub async fn whois(port: u16) -> Result<()> {
@@ -312,7 +353,7 @@ pub async fn down(project_arg: Option<String>, force: bool) -> Result<()> {
     let mut did_something = false;
     let mut failed = false;
 
-    // Native leases are handled independently so a Compose failure never skips them.
+    // 1. Stop native leases belonging to the resolved registry project.
     if let Some(project) = &registry_project {
         match client.call(Request::ListLeases).await {
             Ok(response) if response.ok => {
@@ -325,7 +366,7 @@ pub async fn down(project_arg: Option<String>, force: bool) -> Result<()> {
                     }).await {
                         Ok(result) if result.ok => eprintln!("    ✓ {}", result.payload.unwrap_or_default()),
                         Ok(result) => { failed = true; eprintln!("    ! {}", result.error.unwrap_or_default()); }
-                        Err(error) => { failed = true; eprintln!("    ! {error}"); }
+                        Err(error) => { failed = true; eprintln!("    ! rpc error: {error}"); }
                     }
                 }
             }
@@ -334,25 +375,27 @@ pub async fn down(project_arg: Option<String>, force: bool) -> Result<()> {
         }
     }
 
-    // Match Docker Compose by its actual compose project label, not registry IDs.
-    let mut docker_stopped = false;
+    // 2. Stop the entire Compose project when its label matches.
+    let mut compose_matched = false;
     match client.call(Request::ListPorts).await {
         Ok(response) if response.ok => {
             let ports: Vec<PortEntry> = serde_json::from_value(response.payload.unwrap_or_default())?;
-            let matches: Vec<&PortEntry> = ports.iter().filter(|port| {
-                port.docker.as_ref().and_then(|info| info.compose_project.as_deref()) == Some(name.as_str())
+            let matches: Vec<&PortEntry> = ports.iter().filter(|entry| {
+                entry.docker.as_ref()
+                    .and_then(|docker| docker.compose_project.as_deref()) == Some(name.as_str())
             }).collect();
             if !matches.is_empty() {
+                compose_matched = true;
                 did_something = true;
-                let working_dir = matches.iter().find_map(|port| port.docker.as_ref()?.working_dir.clone())
+                let working_dir = matches.iter()
+                    .find_map(|entry| entry.docker.as_ref()?.working_dir.clone())
                     .or_else(|| registry_project.as_ref().map(|project| project.root.clone()))
                     .unwrap_or_default();
                 eprintln!("  stopping docker compose '{}' ({} published port(s))", name, matches.len());
-                match client.call(Request::StopDockerCompose { project_name: name.clone(), working_dir }).await {
-                    Ok(result) if result.ok => {
-                        eprintln!("    ✓ {}", result.payload.unwrap_or_default());
-                        docker_stopped = true;
-                    }
+                match client.call(Request::StopDockerCompose {
+                    project_name: name.clone(), working_dir, force,
+                }).await {
+                    Ok(result) if result.ok => eprintln!("    ✓ {}", result.payload.unwrap_or_default()),
                     Ok(result) => { failed = true; eprintln!("    ! {}", result.error.unwrap_or_default()); }
                     Err(error) => { failed = true; eprintln!("    ! rpc error: {error}"); }
                 }
@@ -362,8 +405,8 @@ pub async fn down(project_arg: Option<String>, force: bool) -> Result<()> {
         Err(error) => { failed = true; eprintln!("  ! port lookup: {error}"); }
     }
 
-    // Covers a daemon restart before the Docker scanner's first refresh.
-    if !docker_stopped {
+    // 3. Compose fallback when the daemon restarted before Docker discovery.
+    if !compose_matched {
         let root = registry_project.as_ref().map(|project| project.root.as_str())
             .or_else(|| cwd_project.as_ref().map(|project| project.root.as_str()));
         if let Some(root) = root {
@@ -371,7 +414,7 @@ pub async fn down(project_arg: Option<String>, force: bool) -> Result<()> {
                 did_something = true;
                 eprintln!("  trying docker compose down in {root} (scanner may not have refreshed yet)");
                 match client.call(Request::StopDockerCompose {
-                    project_name: name.clone(), working_dir: root.to_string(),
+                    project_name: name.clone(), working_dir: root.to_owned(), force,
                 }).await {
                     Ok(result) if result.ok => eprintln!("    ✓ {}", result.payload.unwrap_or_default()),
                     Ok(result) => { failed = true; eprintln!("    ! {}", result.error.unwrap_or_default()); }
@@ -381,12 +424,45 @@ pub async fn down(project_arg: Option<String>, force: bool) -> Result<()> {
         }
     }
 
+    // 4. Exact-name standalone match only. Compose containers are deliberately excluded.
+    match client.call(Request::ListPorts).await {
+        Ok(response) if response.ok => {
+            let ports: Vec<PortEntry> = serde_json::from_value(response.payload.unwrap_or_default())?;
+            let mut seen = std::collections::HashSet::<String>::new();
+            let standalone: Vec<DockerInfo> = ports.iter()
+                .filter_map(|entry| entry.docker.as_ref())
+                .filter(|docker| {
+                    docker.container_name == name
+                        && docker.compose_project.is_none()
+                        && seen.insert(docker.container_id.clone())
+                })
+                .cloned()
+                .collect();
+
+            for docker in standalone {
+                did_something = true;
+                eprintln!("  stopping standalone container '{}'", docker.container_name);
+                match client.call(Request::StopDockerContainer {
+                    name: docker.container_name.clone(), force,
+                }).await {
+                    Ok(result) if result.ok => eprintln!("    ✓ {}", result.payload.unwrap_or_default()),
+                    Ok(result) => { failed = true; eprintln!("    ! {}", result.error.unwrap_or_default()); }
+                    Err(error) => { failed = true; eprintln!("    ! rpc error: {error}"); }
+                }
+            }
+        }
+        Ok(response) => { failed = true; eprintln!("  ! Docker lookup: {}", response.error.unwrap_or_default()); }
+        Err(error) => { failed = true; eprintln!("  ! Docker lookup: {error}"); }
+    }
+
     if !did_something {
         eprintln!("[portpilot] nothing to stop for '{}'", name);
     } else if !failed {
         eprintln!("[portpilot] done");
     }
-    if failed { anyhow::bail!("one or more services could not be stopped"); }
+    if failed {
+        anyhow::bail!("one or more services could not be stopped");
+    }
     Ok(())
 }
 

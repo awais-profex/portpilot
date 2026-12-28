@@ -21,11 +21,21 @@ fn kill_group_or_pid(pid: u32, signal: i32) -> i32 {
 fn kill_group_or_pid(_pid: u32, _signal: i32) -> i32 { -1 }
 
 
-async fn stop_docker_compose(project_name: &str, working_dir: &str) -> anyhow::Result<String> {
+async fn stop_docker_compose(
+    project_name: &str,
+    working_dir: &str,
+    force: bool,
+) -> anyhow::Result<String> {
     use std::path::Path;
     use tokio::process::Command;
-    if working_dir.trim().is_empty() { anyhow::bail!("working_dir is required for docker compose down"); }
-    if !Path::new(working_dir).is_dir() { anyhow::bail!("working_dir does not exist: {working_dir}"); }
+
+    if working_dir.trim().is_empty() {
+        anyhow::bail!("working_dir is required for docker compose down");
+    }
+    if !Path::new(working_dir).is_dir() {
+        anyhow::bail!("working_dir does not exist: {working_dir}");
+    }
+
     let config_files = discover_compose_config(project_name).await;
     let mut command = Command::new("docker");
     command.arg("compose");
@@ -37,13 +47,45 @@ async fn stop_docker_compose(project_name: &str, working_dir: &str) -> anyhow::R
     } else {
         command.args(["--project-directory", working_dir, "-p", project_name, "down"]);
     }
+    if force {
+        command.args(["-t", "0"]);
+    }
+
     let output = command.output().await?;
     if output.status.success() {
         let stdout = String::from_utf8_lossy(&output.stdout);
-        if stdout.trim().is_empty() { Ok(format!("stopped docker compose project '{project_name}'")) }
-        else { Ok(format!("docker compose: {}", stdout.trim())) }
+        if stdout.trim().is_empty() {
+            Ok(format!("stopped docker compose project '{project_name}'"))
+        } else {
+            Ok(format!("docker compose: {}", stdout.trim()))
+        }
     } else {
         anyhow::bail!("docker compose down failed: {}", String::from_utf8_lossy(&output.stderr).trim())
+    }
+}
+
+/// Stop one Docker container. Force mode uses docker kill (SIGKILL).
+async fn stop_docker_container(name: &str, force: bool) -> anyhow::Result<String> {
+    use tokio::process::Command;
+
+    if name.trim().is_empty() {
+        anyhow::bail!("container name is required");
+    }
+    let subcommand = if force { "kill" } else { "stop" };
+    let output = Command::new("docker")
+        .args([subcommand, name])
+        .output()
+        .await?;
+
+    if output.status.success() {
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        Ok(if stdout.is_empty() {
+            format!("stopped container '{name}'")
+        } else {
+            format!("{subcommand}: {stdout}")
+        })
+    } else {
+        anyhow::bail!("docker {subcommand} failed: {}", String::from_utf8_lossy(&output.stderr).trim())
     }
 }
 
@@ -279,8 +321,14 @@ async fn dispatch(req: Request, state: &Arc<SharedState>) -> Response {
                 Err(e) => Response::err(e.to_string()),
             }
         }
-        Request::StopDockerCompose { project_name, working_dir } => {
-            match stop_docker_compose(&project_name, &working_dir).await {
+        Request::StopDockerCompose { project_name, working_dir, force } => {
+            match stop_docker_compose(&project_name, &working_dir, force).await {
+                Ok(message) => Response::ok(&message),
+                Err(error) => Response::err(error.to_string()),
+            }
+        }
+        Request::StopDockerContainer { name, force } => {
+            match stop_docker_container(&name, force).await {
                 Ok(message) => Response::ok(&message),
                 Err(error) => Response::err(error.to_string()),
             }
