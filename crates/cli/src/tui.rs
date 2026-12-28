@@ -69,12 +69,14 @@ async fn inner_loop(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> Re
                         HealthStatus::Unknown => ("?".into(), Style::default().fg(Color::DarkGray)),
                     },
                 };
+                let (tunnel_text,tunnel_style)=match p.tunnel.as_ref(){Some(t)=>(format!("🌐 {}",t.provider.as_str()),Style::default().fg(Color::Cyan)),None=>("—".to_string(),Style::default().fg(Color::DarkGray))};
                 Row::new(vec![
                     Cell::from(p.port.to_string()),
                     Cell::from(p.process_name.clone()),
                     Cell::from(p.pid.map(|x| x.to_string()).unwrap_or("-".into())),
                     Cell::from(p.project.as_ref().map(|x| x.name.clone()).unwrap_or("-".into())),
                     Cell::from(h_text).style(h_style),
+                    Cell::from(tunnel_text).style(tunnel_style),
                 ])
             }).collect();
             let table = Table::new(
@@ -85,9 +87,10 @@ async fn inner_loop(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> Re
                     Constraint::Length(8),
                     Constraint::Length(20),
                     Constraint::Length(8),
+                    Constraint::Length(14),
                 ],
             )
-            .header(Row::new(vec!["PORT", "PROCESS", "PID", "PROJECT", "HEALTH"])
+            .header(Row::new(vec!["PORT", "PROCESS", "PID", "PROJECT", "HEALTH", "TUNNEL"])
                 .style(Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)))
             .block(Block::default().borders(Borders::ALL).title(" PortPilot "))
             .highlight_style(Style::default().bg(Color::DarkGray));
@@ -101,6 +104,7 @@ async fn inner_loop(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> Re
             let help = Paragraph::new(Line::from(vec![
                 Span::styled("q", Style::default().fg(Color::Green)), Span::raw(" quit  "),
                 Span::styled("k", Style::default().fg(Color::Green)), Span::raw(" kill  "),
+                Span::styled("t", Style::default().fg(Color::Green)), Span::raw(" tunnel  "),
                 Span::styled("/", Style::default().fg(Color::Green)), Span::raw(" filter  "),
                 Span::styled("↑↓", Style::default().fg(Color::Green)), Span::raw(" move"),
             ]));
@@ -123,6 +127,9 @@ async fn inner_loop(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> Re
                         KeyCode::Char('/') => editing_filter = true,
                         KeyCode::Down => { state.select(state.selected().map(|s| s+1)); }
                         KeyCode::Up => { state.select(state.selected().and_then(|s| s.checked_sub(1))); }
+                        KeyCode::Char('t') | KeyCode::Char('T') => {
+                            if let Some(idx)=state.selected(){if let Some(p)=filtered.get(idx){let req=if p.tunnel.is_some(){Request::StopTunnel{port:p.port}}else{Request::StartTunnel{port:p.port,provider:None}};let _=client.call(req).await;}}
+                        }
                         KeyCode::Char('k') => {
                             if let Some(idx) = state.selected() {
                                 if let Some(p) = filtered.get(idx) {
