@@ -9,6 +9,7 @@ pub mod model;
 pub mod project;
 pub mod registry;
 pub mod scanner;
+pub mod systemd;
 
 pub use assign::*;
 pub use env_file::*;

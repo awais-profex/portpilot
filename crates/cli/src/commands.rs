@@ -52,11 +52,36 @@ pub async fn list(port_filter: Option<u16>) -> Result<()> {
                 p.bind_addr,
                 truncate(p.project.as_ref().map(|x| x.name.as_str()).unwrap_or("-"), 18),
                 fmt_health(p.health.as_ref()),
-                if p.docker.is_some() { "docker" } else { "-" },
+                if p.docker.is_some() { "docker" } else if p.systemd.is_some() { "systemd" } else { "-" },
             );
         }
     }
     Ok(())
+}
+
+pub async fn systemd_list() -> Result<()> {
+    let client = Client::new();
+    let response = client.call(Request::ListPorts).await?;
+    if !response.ok { anyhow::bail!(response.error.unwrap_or_default()); }
+    let ports: Vec<PortEntry> = serde_json::from_value(response.payload.unwrap())?;
+    let systemd_ports: Vec<&PortEntry> = ports.iter().filter(|port| port.systemd.is_some()).collect();
+    if systemd_ports.is_empty() { println!("no systemd-managed ports"); return Ok(()); }
+    println!("{:<6} {:<28} {:<12} {:<10} {}", "PORT", "UNIT", "STATE", "HEALTH", "DESCRIPTION");
+    for port in systemd_ports {
+        let info = port.systemd.as_ref().expect("filtered systemd port");
+        println!("{:<6} {:<28} {:<12} {:<10} {}",
+            port.port, truncate(&info.unit, 28), truncate(&info.active_state, 12),
+            fmt_health(port.health.as_ref()), truncate(info.description.as_deref().unwrap_or("-"), 40));
+    }
+    Ok(())
+}
+
+pub async fn systemd_restart(unit: String) -> Result<()> {
+    let client = Client::new();
+    let unit_name = if unit.ends_with(".service") { unit } else { format!("{unit}.service") };
+    let response = client.call(Request::RestartSystemdUnit { unit: unit_name.clone() }).await?;
+    if response.ok { eprintln!("[portpilot] restarted {unit_name}"); Ok(()) }
+    else { anyhow::bail!("{}", response.error.unwrap_or_default()) }
 }
 
 pub async fn docker() -> Result<()> {
@@ -971,6 +996,8 @@ fn event_type_name(event: &Event) -> &'static str {
         Event::ScanTick { .. } => "ScanTick",
         Event::DockerDetected { .. } => "DockerDetected",
         Event::DockerRemoved { .. } => "DockerRemoved",
+        Event::SystemdDetected { .. } => "SystemdDetected",
+        Event::SystemdRemoved { .. } => "SystemdRemoved",
     }
 }
 
@@ -991,5 +1018,7 @@ fn summarize_event(event: &Event) -> String {
         Event::DockerDetected { port, info } => format!("DOCKER+  port={} container={} image={} project={}",
             port, info.container_name, info.image, info.compose_project.as_deref().unwrap_or("-")),
         Event::DockerRemoved { port, container_id } => format!("DOCKER-  port={} container={}", port, container_id),
+        Event::SystemdDetected { port, info } => format!("SYSTEMD+ port={} unit={}", port, info.unit),
+        Event::SystemdRemoved { port, unit } => format!("SYSTEMD- port={} unit={}", port, unit),
     }
 }

@@ -80,6 +80,8 @@ enum Cmd {
         #[command(subcommand)]
         cmd: Option<DockerCmd>,
     },
+    /// Systemd user unit management
+    Systemd { #[command(subcommand)] cmd: Option<SystemdCmd> },
     /// Interactive TUI (default)
     Tui,
 }
@@ -103,6 +105,14 @@ enum DockerCmd {
     },
 }
 
+#[derive(Subcommand)]
+enum SystemdCmd {
+    /// List systemd-managed ports (default)
+    List,
+    /// Restart a systemd user unit
+    Restart { unit: String },
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
@@ -117,6 +127,10 @@ async fn main() -> Result<()> {
         Some(Cmd::Check { port }) => commands::check(port).await,
         Some(Cmd::Events { limit, event_type }) => commands::events(limit, event_type).await,
         Some(Cmd::Orphans) => commands::orphans().await,
+        Some(Cmd::Systemd { cmd }) => match cmd {
+            None | Some(SystemdCmd::List) => commands::systemd_list().await,
+            Some(SystemdCmd::Restart { unit }) => commands::systemd_restart(unit).await,
+        },
         Some(Cmd::Docker { cmd }) => match cmd {
             None | Some(DockerCmd::List) => commands::docker().await,
             Some(DockerCmd::Stop { target, force }) => commands::docker_stop(target, force).await,

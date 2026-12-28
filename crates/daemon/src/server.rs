@@ -21,6 +21,20 @@ fn kill_group_or_pid(pid: u32, signal: i32) -> i32 {
 fn kill_group_or_pid(_pid: u32, _signal: i32) -> i32 { -1 }
 
 
+async fn restart_systemd_unit(unit: &str) -> anyhow::Result<String> {
+    use tokio::process::Command;
+    let unit = unit.trim();
+    if unit.is_empty() || unit.starts_with('-') || unit.contains('/') {
+        anyhow::bail!("a valid systemd user unit name is required");
+    }
+    let output = Command::new("systemctl").args(["--user", "restart", unit]).output().await?;
+    if output.status.success() {
+        Ok(format!("restarted systemd unit '{unit}'"))
+    } else {
+        anyhow::bail!("systemctl --user restart failed: {}", String::from_utf8_lossy(&output.stderr).trim())
+    }
+}
+
 async fn stop_docker_compose(
     project_name: &str,
     working_dir: &str,
@@ -376,6 +390,10 @@ async fn dispatch(req: Request, state: &Arc<SharedState>) -> Response {
                 Err(error) => Response::err(error.to_string()),
             }
         }
+        Request::RestartSystemdUnit { unit } => match restart_systemd_unit(&unit).await {
+            Ok(message) => Response::ok(&message),
+            Err(error) => Response::err(error.to_string()),
+        },
         Request::StopDockerContainer { name, force } => {
             match stop_docker_container(&name, force).await {
                 Ok(message) => Response::ok(&message),

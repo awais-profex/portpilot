@@ -35,6 +35,8 @@ pub(crate) fn event_type_name(event: &Event) -> &'static str {
         Event::ScanTick { .. } => "ScanTick",
         Event::DockerDetected { .. } => "DockerDetected",
         Event::DockerRemoved { .. } => "DockerRemoved",
+        Event::SystemdDetected { .. } => "SystemdDetected",
+        Event::SystemdRemoved { .. } => "SystemdRemoved",
     }
 }
 

@@ -23,6 +23,7 @@ pub enum Request {
         #[serde(default)]
         force: bool,
     },
+    RestartSystemdUnit { unit: String },
     StopDockerContainer {
         name: String,
         #[serde(default)]

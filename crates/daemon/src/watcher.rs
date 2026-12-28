@@ -20,6 +20,7 @@ pub struct SharedState {
     pub orphans: RwLock<HashMap<u16, Option<u32>>>,
     pub event_log: Arc<portpilot_core::events::EventLog>,
     pub docker: RwLock<HashMap<u16, DockerInfo>>,
+    pub systemd: RwLock<HashMap<u16, portpilot_core::systemd::SystemdInfo>>,
     pub started_at: std::time::Instant,
     pub event_counts: RwLock<HashMap<String, u64>>,
 }
@@ -91,9 +92,21 @@ pub async fn watch_loop(state: Arc<SharedState>, interval_ms: u64) {
                             health: None,
                             orphan: false,
                             docker: Some(info.clone()),
+                            systemd: None,
                         });
                     }
                 }
+                // Enrich ports owned by systemd user services.
+                let systemd_map = state.systemd.read().await.clone();
+                for entry in &mut entries {
+                    if let Some(info) = systemd_map.get(&entry.port) {
+                        entry.systemd = Some(info.clone());
+                        if entry.process_name.len() < 3 || entry.process_name.contains("systemd") {
+                            entry.process_name = info.unit.trim_end_matches(".service").to_owned();
+                        }
+                    }
+                }
+
                 // Auto-lease Compose ports before orphan detection so the same
                 // scan sees the new leases and does not report false orphans.
                 auto_lease_docker_ports(&state, &entries).await;
@@ -115,6 +128,7 @@ pub async fn watch_loop(state: Arc<SharedState>, interval_ms: u64) {
                         entry.orphan = entry.port > 1024
                             && !lease_ports.contains(&entry.port)
                             && entry.docker.is_none()
+                            && entry.systemd.is_none()
                             // docker-proxy can appear before the Docker scanner's next
                             // enrichment pass; avoid transient false-positive orphans.
                             && !entry.process_name.contains("docker")

@@ -5,6 +5,7 @@ mod web;
 mod health;
 mod docker_task;
 mod metrics;
+mod systemd_task;
 
 use anyhow::Result;
 use portpilot_core::health::ProbeConfig;
@@ -38,6 +39,7 @@ async fn main() -> Result<()> {
         orphans: RwLock::new(HashMap::new()),
         event_log: Arc::clone(&event_log),
         docker: RwLock::new(HashMap::new()),
+        systemd: RwLock::new(HashMap::new()),
         started_at: std::time::Instant::now(),
         event_counts: RwLock::new(HashMap::new()),
     });
@@ -88,6 +90,14 @@ async fn main() -> Result<()> {
         let st = Arc::clone(&state);
         tokio::spawn(async move {
             docker_task::docker_loop(st, std::time::Duration::from_secs(5)).await;
+        });
+    }
+
+    // Systemd user-unit scanner runs independently from procfs and Docker scans.
+    {
+        let st = Arc::clone(&state);
+        tokio::spawn(async move {
+            systemd_task::systemd_loop(st, std::time::Duration::from_secs(5)).await;
         });
     }
 

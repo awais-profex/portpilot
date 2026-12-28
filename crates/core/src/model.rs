@@ -1,5 +1,6 @@
 use crate::health::Health;
 use crate::docker::DockerInfo;
+use crate::systemd::SystemdInfo;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::net::IpAddr;
@@ -24,6 +25,9 @@ pub struct PortEntry {
     pub orphan: bool,
     #[serde(default)]
     pub docker: Option<DockerInfo>,
+    /// Daemon-enriched systemd user service metadata.
+    #[serde(default)]
+    pub systemd: Option<SystemdInfo>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -100,4 +104,6 @@ pub enum Event {
     ScanTick { at: DateTime<Utc>, count: usize },
     DockerDetected { port: u16, info: DockerInfo },
     DockerRemoved { port: u16, container_id: String },
+    SystemdDetected { port: u16, info: SystemdInfo },
+    SystemdRemoved { port: u16, unit: String },
 }
