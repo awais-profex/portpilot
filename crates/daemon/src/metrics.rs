@@ -109,7 +109,7 @@ pub async fn render(state: &Arc<SharedState>) -> String {
             *aggregate.entry(status).or_insert(0) += 1;
 
             for candidate in STATUSES {
-                let value = usize::from(candidate == status);
+                let value = if candidate == status { 1 } else { 0 };
                 output.push_str(&format!(
                     "portpilot_health{{port=\"{}\",status=\"{}\"}} {}\n",
                     port.port, candidate, value
@@ -233,10 +233,7 @@ mod tests {
 
     #[test]
     fn event_names_cover_all_event_variants() {
-        let event = Event::ScanTick {
-            at: chrono::Utc::now(),
-            count: 0,
-        };
-        assert_eq!(event_type_name(&event), "ScanTick");
+        let event = Event::PortClosed { port: 3000, pid: None };
+        assert_eq!(event_type_name(&event), "PortClosed");
     }
 }
