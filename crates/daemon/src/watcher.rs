@@ -1,0 +1,152 @@
+// crates/daemon/src/watcher.rs
+use anyhow::Result;
+use portpilot_core::health::{Health, ProbeConfig};
+use portpilot_core::model::{Event, LeaseState};
+use portpilot_core::project::project_for_pid;
+use portpilot_core::scanner::{procfs::ProcfsScanner, PortScanner};
+use portpilot_core::Registry;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use tokio::sync::{broadcast, Mutex, RwLock};
+
+pub struct SharedState {
+    pub ports: RwLock<Vec<portpilot_core::model::PortEntry>>,
+    pub events: broadcast::Sender<Event>,
+    pub registry: Arc<Registry>,
+    pub assign_lock: Mutex<()>,
+    pub health: RwLock<HashMap<u16, Health>>,
+    pub probe_config: ProbeConfig,
+}
+
+pub async fn watch_loop(state: Arc<SharedState>, interval_ms: u64) {
+    let scanner = ProcfsScanner;
+    let mut tick = tokio::time::interval(std::time::Duration::from_millis(interval_ms));
+    loop {
+        tick.tick().await;
+        match scanner.scan() {
+            Ok(mut entries) => {
+                // enrich with project mapping + persist new projects
+                for e in &mut entries {
+                    if let Some(pid) = e.pid {
+                        if let Some(proj) = project_for_pid(pid) {
+                            if let Err(err) = state.registry.ensure_project(&proj) {
+                                tracing::warn!("registry: {err}");
+                            }
+                            e.project = Some(proj);
+                        }
+                    }
+                }
+                // diff against previous to emit open/close events
+                let prev = state.ports.read().await.clone();
+                emit_diff(&state.events, &prev, &entries);
+                *state.ports.write().await = entries;
+
+                // reap leases: promote Pending→Active when bound, release when closed/expired
+                let bound: HashSet<u16> = state
+                    .ports
+                    .read()
+                    .await
+                    .iter()
+                    .map(|p| p.port)
+                    .collect();
+                reap_leases(&state, &bound).await;
+            }
+            Err(e) => tracing::warn!("scan failed: {e}"),
+        }
+    }
+}
+
+fn emit_diff(
+    tx: &broadcast::Sender<Event>,
+    prev: &[portpilot_core::model::PortEntry],
+    next: &[portpilot_core::model::PortEntry],
+) {
+    for p in next {
+        if !prev.iter().any(|x| x.port == p.port && x.pid == p.pid) {
+            let _ = tx.send(Event::PortOpened(p.clone()));
+        }
+    }
+    for p in prev {
+        if !next.iter().any(|x| x.port == p.port && x.pid == p.pid) {
+            let _ = tx.send(Event::PortClosed { port: p.port, pid: p.pid });
+        }
+    }
+}
+
+/// Lease reaper: promote Pending→Active when the port is bound; release leases
+/// that were never bound within the grace window, or whose port has closed.
+async fn reap_leases(state: &Arc<SharedState>, bound: &HashSet<u16>) {
+    let now = chrono::Utc::now();
+    let Ok(leases) = state.registry.list_leases() else {
+        return;
+    };
+
+    for lease in leases {
+        let is_bound = bound.contains(&lease.port);
+        match lease.state {
+            LeaseState::Pending => {
+                if is_bound {
+                    // Process bound its port → promote to Active
+                    if state
+                        .registry
+                        .set_lease_state(&lease.id, &LeaseState::Active)
+                        .is_ok()
+                    {
+                        tracing::info!(
+                            "lease {} → active (port {} bound)",
+                            lease.id,
+                            lease.port
+                        );
+                        // Immediate probe so the UIs see health right away
+                        let st = Arc::clone(state);
+                        let p = lease.port;
+                        let cfg = state.probe_config.clone();
+                        tokio::spawn(async move {
+                            let bind_addr = match st.ports.read().await.iter().find(|x| x.port == p) {
+                                Some(e) => e.bind_addr,
+                                None => return,
+                            };
+                            let h = portpilot_core::health::probe(bind_addr, p, &cfg).await;
+                            let mut map = st.health.write().await;
+                            let changed = map.get(&p).map(|old| old.status != h.status).unwrap_or(true);
+                            map.insert(p, h.clone());
+                            drop(map);
+                            if changed {
+                                let _ = st.events.send(Event::HealthUpdated { port: p, health: h });
+                            }
+                        });
+                    }
+                } else if (now - lease.created_at).num_seconds() > 120 {
+                    // Never bound within grace window → release
+                    if state.registry.delete_lease(&lease.id).is_ok() {
+                        let _ = state.events.send(Event::LeaseReleased {
+                            lease_id: lease.id.clone(),
+                            port: lease.port,
+                        });
+                        tracing::info!(
+                            "lease {} expired (never bound, port {})",
+                            lease.id,
+                            lease.port
+                        );
+                    }
+                }
+            }
+            LeaseState::Active => {
+                if !is_bound {
+                    // Port closed → release
+                    if state.registry.delete_lease(&lease.id).is_ok() {
+                        let _ = state.events.send(Event::LeaseReleased {
+                            lease_id: lease.id.clone(),
+                            port: lease.port,
+                        });
+                        tracing::info!(
+                            "lease {} released (port {} closed)",
+                            lease.id,
+                            lease.port
+                        );
+                    }
+                }
+            }
+        }
+    }
+}

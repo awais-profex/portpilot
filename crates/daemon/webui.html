@@ -1,0 +1,229 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>PortPilot</title>
+<style>
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: #0d1117; color: #c9d1d9;
+    font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+    font-size: 13px;
+  }
+  header {
+    display: flex; align-items: center; gap: 16px;
+    padding: 14px 24px; border-bottom: 1px solid #21262d;
+  }
+  h1 { margin: 0; font-size: 15px; color: #58a6ff; font-weight: 600; letter-spacing: .3px; }
+  #status { font-size: 11px; color: #8b949e; display: flex; align-items: center; gap: 6px; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: #f85149; transition: background .2s; }
+  #status.connected .dot { background: #3fb950; box-shadow: 0 0 6px #3fb95088; }
+  .toolbar {
+    display: flex; gap: 12px; align-items: center;
+    padding: 12px 24px; border-bottom: 1px solid #21262d;
+  }
+  input[type="text"] {
+    background: #161b22; border: 1px solid #30363d; color: #c9d1d9;
+    padding: 6px 10px; border-radius: 6px; font-family: inherit; font-size: 12px;
+    width: 300px; transition: border-color .15s;
+  }
+  input[type="text"]:focus { outline: none; border-color: #58a6ff; }
+  .count { color: #8b949e; font-size: 12px; }
+  table { width: 100%; border-collapse: collapse; }
+  thead th {
+    text-align: left; padding: 10px 24px; color: #8b949e;
+    font-weight: 500; font-size: 10px; text-transform: uppercase;
+    letter-spacing: .6px; border-bottom: 1px solid #21262d;
+    position: sticky; top: 0; background: #0d1117; z-index: 1;
+  }
+  tbody td {
+    padding: 10px 24px; border-bottom: 1px solid #161b22;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 320px;
+  }
+  tbody tr:hover td { background: #161b22; }
+  .port { color: #58a6ff; font-weight: 600; }
+  .pid { color: #8b949e; }
+  .bind { color: #8b949e; font-size: 11px; }
+  .project { color: #a371f7; }
+  .health {
+    text-align: center;
+  }
+  .health .badge {
+    display: inline-block; padding: 2px 8px; border-radius: 10px;
+    font-size: 11px; font-weight: 500; white-space: nowrap;
+  }
+  .health.ok      .badge { background: #238636; color: #fff; }
+  .health.warn    .badge { background: #9e6a03; color: #fff; }
+  .health.bad     .badge { background: #da3633; color: #fff; }
+  .health.unknown .badge { background: #30363d; color: #8b949e; }
+  .empty { text-align: center; padding: 40px; color: #8b949e; }
+  .kill {
+    background: transparent; border: 1px solid #30363d; color: #f85149;
+    padding: 4px 10px; border-radius: 4px; cursor: pointer;
+    font-family: inherit; font-size: 11px; transition: all .15s;
+  }
+  .kill:hover:not(:disabled) { background: #f85149; color: #0d1117; border-color: #f85149; }
+  .kill:disabled { opacity: .4; cursor: not-allowed; }
+  .flash { animation: flash 1.4s ease-out; }
+  @keyframes flash { 0% { background: #1f6feb55; } 100% { background: transparent; } }
+  footer { padding: 12px 24px; color: #6e7681; font-size: 11px; border-top: 1px solid #21262d; }
+</style>
+</head>
+<body>
+  <header>
+    <h1>⬢ PortPilot</h1>
+    <div id="status"><span class="dot"></span><span id="status-text">connecting…</span></div>
+  </header>
+  <div class="toolbar">
+    <input type="text" id="filter" placeholder="filter port, process, project…">
+    <span class="count" id="count">—</span>
+  </div>
+  <table>
+    <thead><tr>
+      <th>Port</th><th>Process</th><th>PID</th><th>Project</th><th>Bind</th><th>Health</th><th></th>
+    </tr></thead>
+    <tbody id="rows">
+      <tr><td colspan="7" class="empty">Loading…</td></tr>
+    </tbody>
+  </table>
+  <footer>portpilot daemon · localhost only</footer>
+
+<script>
+const $rows = document.getElementById('rows');
+const $filter = document.getElementById('filter');
+const $count = document.getElementById('count');
+const $status = document.getElementById('status');
+const $statusText = document.getElementById('status-text');
+
+let ports = [];
+let fresh = new Set();
+
+const key = p => `${p.port}:${p.pid ?? ''}`;
+const esc = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+
+function render() {
+  const q = $filter.value.trim().toLowerCase();
+  const list = ports.filter(p => !q
+    || String(p.port).includes(q)
+    || p.process_name.toLowerCase().includes(q)
+    || (p.project?.name ?? '').toLowerCase().includes(q)
+  ).sort((a, b) => a.port - b.port);
+
+  $count.textContent = `${list.length} port${list.length === 1 ? '' : 's'}`;
+
+  if (!list.length) {
+    $rows.innerHTML = `<tr><td colspan="6" class="empty">${ports.length ? 'No matches.' : 'No listening ports.'}</td></tr>`;
+    return;
+  }
+
+  $rows.innerHTML = list.map(p => {
+    const k = key(p);
+    const isFresh = fresh.has(k);
+    if (isFresh) fresh.delete(k);
+    return `<tr${isFresh ? ' class="flash"' : ''}>
+      <td class="port">${p.port}</td>
+      <td>${esc(p.process_name)}</td>
+      <td class="pid">${p.pid ?? '—'}</td>
+      <td class="project">${esc(p.project?.name ?? '—')}</td>
+      <td class="bind">${esc(String(p.bind_addr))}</td>
+      ${healthCell(p)}
+      <td>${p.pid ? `<button class="kill" data-port="${p.port}">kill</button>` : ''}</td>
+    </tr>`;
+  }).join('');
+}
+
+function healthCell(p) {
+  if (!p.health) return `<td class="health unknown"><span class="badge">—</span></td>`;
+  const h = p.health;
+  let cls, text;
+  switch (h.status) {
+    case 'healthy':
+      cls = 'ok';
+      text = h.http_status ? `✓ ${h.http_status}` : `✓ ${h.latency_ms ?? '?'}ms`;
+      break;
+    case 'degraded':
+      cls = 'warn';
+      text = `⚠ ${h.http_status ?? '?'}`;
+      break;
+    case 'unhealthy':
+      cls = 'bad';
+      text = '✗';
+      break;
+    default:
+      cls = 'unknown';
+      text = '?';
+  }
+  const title = h.error ? ` title="${esc(h.error)}"` : '';
+  return `<td class="health ${cls}"${title}><span class="badge">${text}</span></td>`;
+}
+
+async function refresh() {
+  try {
+    const r = await fetch('/api/ports');
+    if (!r.ok) throw new Error(r.status);
+    ports = await r.json();
+    render();
+  } catch (e) { console.error('refresh', e); }
+}
+
+$filter.addEventListener('input', render);
+
+$rows.addEventListener('click', async (e) => {
+  const btn = e.target.closest('.kill');
+  if (!btn) return;
+  const port = btn.dataset.port;
+  btn.disabled = true;
+  btn.textContent = 'killing…';
+  try {
+    const r = await fetch(`/api/ports/${port}/kill`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ force: false }),
+    });
+    if (!r.ok) throw new Error(await r.text());
+    btn.textContent = 'killed';
+    setTimeout(refresh, 300);
+  } catch (e) {
+    btn.textContent = 'failed';
+    setTimeout(() => { btn.textContent = 'kill'; btn.disabled = false; }, 1500);
+  }
+});
+
+function connectSSE() {
+  const es = new EventSource('/api/events');
+  es.onopen = () => {
+    $status.classList.add('connected');
+    $statusText.textContent = 'live';
+  };
+  es.onmessage = (e) => {
+    try {
+      const ev = JSON.parse(e.data);
+      if (ev.type === 'PortOpened') {
+        fresh.add(key(ev));
+        const i = ports.findIndex(p => p.port === ev.port);
+        if (i >= 0) ports[i] = ev; else ports.push(ev);
+        render();
+      } else if (ev.type === 'PortClosed') {
+        ports = ports.filter(p => p.port !== ev.port);
+        render();
+      } else if (ev.type === 'HealthUpdated') {
+        const p = ports.find(x => x.port === ev.port);
+        if (p) { p.health = ev.health; render(); }
+      }
+    } catch (err) { console.error('sse parse', err); }
+  };
+  es.onerror = () => {
+    $status.classList.remove('connected');
+    $statusText.textContent = 'reconnecting…';
+    es.close();
+    setTimeout(connectSSE, 2000);
+  };
+}
+
+refresh();
+connectSSE();
+setInterval(refresh, 5000); // safety net
+</script>
+</body>
+</html>

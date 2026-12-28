@@ -1,0 +1,119 @@
+use anyhow::Result;
+use axum::{
+    extract::{Path, State},
+    http::StatusCode,
+    response::{sse, Html, IntoResponse, Response, Sse},
+    routing::{get, post},
+    Json, Router,
+};
+use futures::StreamExt;
+use portpilot_core::health::HealthStatus;
+use portpilot_core::model::{Event, PortEntry, Project};
+use std::convert::Infallible;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio_stream::wrappers::BroadcastStream;
+
+use crate::rpc::KillSignal;
+use crate::watcher::SharedState;
+
+const WEBUI_HTML: &str = include_str!("../webui.html");
+
+pub async fn run(port: u16, state: Arc<SharedState>) -> Result<()> {
+    let app = Router::new()
+        .route("/", get(serve_ui))
+        .route("/api/ports", get(list_ports))
+        .route("/api/ports/:port", get(get_port))
+        .route("/api/ports/:port/kill", post(kill_port))
+        .route("/api/projects", get(list_projects))
+        .route("/api/events", get(sse_events))
+        .with_state(state);
+
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    tracing::info!("web UI on http://{addr}");
+    axum::serve(listener, app).await?;
+    Ok(())
+}
+
+async fn serve_ui() -> Html<&'static str> {
+    Html(WEBUI_HTML)
+}
+
+async fn list_ports(State(state): State<Arc<SharedState>>) -> Json<Vec<PortEntry>> {
+    let mut ports = state.ports.read().await.clone();
+    let health = state.health.read().await;
+    for p in &mut ports {
+        p.health = health.get(&p.port).cloned();
+    }
+    Json(ports)
+}
+
+async fn get_port(
+    State(state): State<Arc<SharedState>>,
+    Path(port): Path<u16>,
+) -> Response {
+    let ports = state.ports.read().await;
+    let Some(p) = ports.iter().find(|x| x.port == port) else {
+        return (StatusCode::NOT_FOUND, "no listener on that port").into_response();
+    };
+    let mut e = p.clone();
+    e.health = state.health.read().await.get(&port).cloned();
+    Json(e).into_response()
+}
+
+#[derive(serde::Deserialize)]
+struct KillBody {
+    #[serde(default)]
+    force: bool,
+}
+
+async fn kill_port(
+    State(state): State<Arc<SharedState>>,
+    Path(port): Path<u16>,
+    Json(body): Json<KillBody>,
+) -> Response {
+    let ports = state.ports.read().await;
+    let Some(entry) = ports.iter().find(|p| p.port == port) else {
+        return (StatusCode::NOT_FOUND, "port not found").into_response();
+    };
+    let Some(pid) = entry.pid else {
+        return (StatusCode::BAD_REQUEST, "no pid on that port").into_response();
+    };
+    let sig = match body.force {
+        true => libc::SIGKILL,
+        false => libc::SIGTERM,
+    };
+    let rc = unsafe { libc::kill(pid as i32, sig) };
+    if rc == 0 {
+        Json(serde_json::json!({ "killed": pid, "port": port })).into_response()
+    } else {
+        let err = std::io::Error::last_os_error();
+        (StatusCode::INTERNAL_SERVER_ERROR, format!("kill failed: {err}")).into_response()
+    }
+}
+
+async fn list_projects(State(state): State<Arc<SharedState>>) -> Json<Vec<Project>> {
+    Json(state.registry.list_projects().unwrap_or_default())
+}
+
+async fn sse_events(
+    State(state): State<Arc<SharedState>>,
+) -> Sse<impl futures::Stream<Item = Result<sse::Event, Infallible>>> {
+    let rx = state.events.subscribe();
+    let stream = BroadcastStream::new(rx).filter_map(|msg| async move {
+        match msg {
+            Ok(ev) => {
+                let data = serde_json::to_string(&ev).ok()?;
+                Some(Ok::<_, Infallible>(sse::Event::default().data(data)))
+            }
+            Err(_) => None,
+        }
+    });
+
+    Sse::new(stream).keep_alive(
+        sse::KeepAlive::new()
+            .interval(Duration::from_secs(15))
+            .text("keep-alive"),
+    )
+}
