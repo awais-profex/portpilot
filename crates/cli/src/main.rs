@@ -2,6 +2,7 @@ mod client;
 mod commands;
 mod tui;
 mod git_hooks;
+mod ide;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -88,6 +89,9 @@ enum Cmd {
         #[command(subcommand)]
         cmd: GitCmd,
     },
+    Claim { #[arg(long)] write_env: bool, #[arg(long)] port: Option<u16> },
+    ProjectPort { project: Option<String>, #[arg(long)] exit_code: bool },
+    Ide { #[command(subcommand)] cmd: IdeCmd },
     /// Interactive TUI (default)
     Tui,
 }
@@ -110,6 +114,16 @@ enum GitCmd {
         #[arg(short, long)]
         quiet: bool,
     },
+}
+
+#[derive(Subcommand)]
+enum IdeCmd { Vscode { #[command(subcommand)] cmd: VscodeCmd } }
+
+#[derive(Subcommand)]
+enum VscodeCmd {
+    Init { #[arg(long)] dev_cmd: Option<String>, #[arg(short, long)] force: bool },
+    Status,
+    Remove,
 }
 
 #[derive(Subcommand)]
@@ -160,6 +174,15 @@ async fn main() -> Result<()> {
         Some(Cmd::Docker { cmd }) => match cmd {
             None | Some(DockerCmd::List) => commands::docker().await,
             Some(DockerCmd::Stop { target, force }) => commands::docker_stop(target, force).await,
+        },
+        Some(Cmd::Claim { write_env, port }) => commands::claim(write_env, port).await,
+        Some(Cmd::ProjectPort { project, exit_code }) => commands::project_port(project, exit_code).await,
+        Some(Cmd::Ide { cmd }) => match cmd {
+            IdeCmd::Vscode { cmd } => match cmd {
+                VscodeCmd::Init { dev_cmd, force } => commands::ide_vscode_init(dev_cmd, force).await,
+                VscodeCmd::Status => commands::ide_vscode_status().await,
+                VscodeCmd::Remove => commands::ide_vscode_remove().await,
+            },
         },
         Some(Cmd::Git { cmd }) => match cmd {
             GitCmd::Install { force } => commands::git_install(force).await,
