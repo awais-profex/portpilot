@@ -92,6 +92,9 @@ enum Cmd {
     Claim { #[arg(long)] write_env: bool, #[arg(long)] port: Option<u16> },
     ProjectPort { project: Option<String>, #[arg(long)] exit_code: bool },
     Ide { #[command(subcommand)] cmd: IdeCmd },
+    Expose { port:u16, #[arg(short,long)] provider:Option<String> },
+    Unexpose { port:u16 },
+    Tunnels,
     /// Interactive TUI (default)
     Tui,
 }
@@ -193,6 +196,9 @@ async fn main() -> Result<()> {
         Some(Cmd::Env { cmd }) => match cmd.unwrap_or(EnvCmd::Show) {
             EnvCmd::Show => commands::env_show().await,
         },
+        Some(Cmd::Expose { port, provider }) => commands::expose(port, provider).await,
+        Some(Cmd::Unexpose { port }) => commands::unexpose(port).await,
+        Some(Cmd::Tunnels) => commands::tunnels_list().await,
         Some(Cmd::Tui) | None => tui::run().await,
     }
 }

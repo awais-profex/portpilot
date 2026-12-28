@@ -2,6 +2,7 @@ use crate::client::{Client, rpc::{KillSignal, Request}};
 use portpilot_core::health::{Health, HealthStatus};
 use portpilot_core::model::{Event, Lease, LeaseInfo, PortEntry, Project, ProjectRef};
 use portpilot_core::docker::DockerInfo;
+use portpilot_core::tunnel::TunnelInfo;
 use portpilot_core::events::LoggedEvent;
 use portpilot_core::env_file::{resolve_preferred_port, write_env_port};
 use portpilot_core::project::project_for_path;
@@ -667,6 +668,9 @@ pub async fn down(project_arg: Option<String>, force: bool) -> Result<()> {
 
     // 1. Stop native leases belonging to the resolved registry project.
     if let Some(project) = &registry_project {
+        let leases_before: Vec<Lease> = client.call(Request::ListLeases).await.ok().filter(|r| r.ok).and_then(|r| serde_json::from_value(r.payload.unwrap_or_default()).ok()).unwrap_or_default();
+        let project_ports: HashSet<u16> = leases_before.iter().filter(|l| l.project_id == project.id).map(|l| l.port).collect();
+        let tunnels_before: Vec<TunnelInfo> = client.call(Request::ListTunnels).await.ok().filter(|r| r.ok).and_then(|r| serde_json::from_value(r.payload.unwrap_or_default()).ok()).unwrap_or_default();
         match client.call(Request::ListLeases).await {
             Ok(response) if response.ok => {
                 let leases: Vec<Lease> = serde_json::from_value(response.payload.unwrap_or_default())?;
@@ -720,6 +724,12 @@ pub async fn down(project_arg: Option<String>, force: bool) -> Result<()> {
             }
             Ok(response) => { failed = true; eprintln!("  ! lease lookup: {}", response.error.unwrap_or_default()); }
             Err(error) => { failed = true; eprintln!("  ! lease lookup: {error}"); }
+        }
+    }
+
+        for tunnel in tunnels_before.into_iter().filter(|t| project_ports.contains(&t.port)) {
+            eprintln!("  stopping tunnel on port {} ({})", tunnel.port, tunnel.public_url);
+            let _ = client.call(Request::StopTunnel { port: tunnel.port }).await;
         }
     }
 
@@ -1383,3 +1393,7 @@ pub async fn ide_vscode_remove() -> Result<()> {
     eprintln!("[portpilot] removed {removed} task(s) from {}", path.display());
     Ok(())
 }
+
+pub async fn expose(port:u16,provider:Option<String>)->Result<()> { let c=Client::new(); eprintln!("[portpilot] starting tunnel on port {port}…"); let r=c.call(Request::StartTunnel{port,provider}).await?; if !r.ok { anyhow::bail!("{}",r.error.unwrap_or_default()); } let t:TunnelInfo=serde_json::from_value(r.payload.unwrap())?; println!("{}",t.public_url); eprintln!("[portpilot] tunnel active via {} (pid {})",t.provider.as_str(),t.pid); Ok(()) }
+pub async fn unexpose(port:u16)->Result<()> { let r=Client::new().call(Request::StopTunnel{port}).await?; if !r.ok { anyhow::bail!("{}",r.error.unwrap_or_default()); } eprintln!("[portpilot] tunnel on port {port} stopped"); Ok(()) }
+pub async fn tunnels_list()->Result<()> { let r=Client::new().call(Request::ListTunnels).await?; if !r.ok { anyhow::bail!("{}",r.error.unwrap_or_default()); } let ts:Vec<TunnelInfo>=serde_json::from_value(r.payload.unwrap_or_default())?; if ts.is_empty(){println!("no active tunnels");return Ok(())} println!("{:<6} {:<12} {:<12} {}","PORT","PROVIDER","PID","PUBLIC URL"); for t in ts {println!("{:<6} {:<12} {:<12} {}",t.port,t.provider.as_str(),t.pid,t.public_url);} Ok(()) }
