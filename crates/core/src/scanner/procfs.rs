@@ -33,6 +33,7 @@ impl PortScanner for ProcfsScanner {
                 orphan: false,          // enriched by daemon watcher
                 docker: None,           // enriched by Docker task
                 systemd: None,          // enriched by systemd task
+                tunnel: None,
             });
         }
         Ok(entries)

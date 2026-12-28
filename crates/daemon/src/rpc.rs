@@ -41,6 +41,9 @@ pub enum Request {
     ListEvents { limit: usize },
     ProbePort { port: u16 },
     Subscribe,
+    StartTunnel { port: u16, #[serde(default)] provider: Option<String> },
+    StopTunnel { port: u16 },
+    ListTunnels,
     Ping,
 }
 

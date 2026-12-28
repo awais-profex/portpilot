@@ -6,6 +6,7 @@ mod health;
 mod docker_task;
 mod metrics;
 mod systemd_task;
+mod tunnel;
 
 use anyhow::Result;
 use portpilot_core::health::ProbeConfig;
@@ -42,6 +43,8 @@ async fn main() -> Result<()> {
         systemd: RwLock::new(HashMap::new()),
         started_at: std::time::Instant::now(),
         event_counts: RwLock::new(HashMap::new()),
+        tunnels: RwLock::new(HashMap::new()),
+        tunnel_start_lock: Mutex::new(()),
     });
 
     // Subscribe before the watcher starts so early events are persisted.

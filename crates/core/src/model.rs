@@ -1,6 +1,7 @@
 use crate::health::Health;
 use crate::docker::DockerInfo;
 use crate::systemd::SystemdInfo;
+use crate::tunnel::TunnelInfo;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::net::IpAddr;
@@ -28,6 +29,8 @@ pub struct PortEntry {
     /// Daemon-enriched systemd user service metadata.
     #[serde(default)]
     pub systemd: Option<SystemdInfo>,
+    #[serde(default)]
+    pub tunnel: Option<TunnelInfo>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -106,4 +109,6 @@ pub enum Event {
     DockerRemoved { port: u16, container_id: String },
     SystemdDetected { port: u16, info: SystemdInfo },
     SystemdRemoved { port: u16, unit: String },
+    TunnelStarted(TunnelInfo),
+    TunnelStopped { port: u16 },
 }

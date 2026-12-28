@@ -10,6 +10,7 @@ pub mod project;
 pub mod registry;
 pub mod scanner;
 pub mod systemd;
+pub mod tunnel;
 
 pub use assign::*;
 pub use env_file::*;

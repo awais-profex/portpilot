@@ -23,6 +23,8 @@ pub struct SharedState {
     pub systemd: RwLock<HashMap<u16, portpilot_core::systemd::SystemdInfo>>,
     pub started_at: std::time::Instant,
     pub event_counts: RwLock<HashMap<String, u64>>,
+    pub tunnels: RwLock<HashMap<u16, portpilot_core::tunnel::TunnelInfo>>,
+    pub tunnel_start_lock: Mutex<()>,
 }
 
 pub async fn watch_loop(state: Arc<SharedState>, interval_ms: u64) {

@@ -37,6 +37,8 @@ pub(crate) fn event_type_name(event: &Event) -> &'static str {
         Event::DockerRemoved { .. } => "DockerRemoved",
         Event::SystemdDetected { .. } => "SystemdDetected",
         Event::SystemdRemoved { .. } => "SystemdRemoved",
+        Event::TunnelStarted(_) => "TunnelStarted",
+        Event::TunnelStopped { .. } => "TunnelStopped",
     }
 }
 
