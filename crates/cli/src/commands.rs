@@ -1,6 +1,6 @@
 use crate::client::{Client, rpc::{KillSignal, Request}};
 use portpilot_core::health::{Health, HealthStatus};
-use portpilot_core::model::{LeaseInfo, ProjectRef};
+use portpilot_core::model::{Lease, LeaseInfo, Project, ProjectRef};
 use portpilot_core::project::project_for_path;
 use anyhow::{anyhow, Result};
 use tokio::process::Command;
@@ -68,6 +68,7 @@ pub async fn run(cmd: Vec<String>) -> Result<()> {
         .call(Request::AssignPort {
             project: project.clone(),
             preferred: None,
+            command: None,
         })
         .await?;
     if !resp.ok {
@@ -96,6 +97,143 @@ pub async fn run(cmd: Vec<String>) -> Result<()> {
 
     eprintln!("[portpilot] child exited with {:?}", status.code());
     std::process::exit(status.code().unwrap_or(1));
+}
+
+
+/// Start a managed service and assign its PORT environment variable.
+pub async fn up(cmd: Vec<String>, detach: bool) -> Result<()> {
+    if cmd.is_empty() {
+        anyhow::bail!("usage: portpilot up [-d] -- <command>");
+    }
+    let cwd = std::env::current_dir()?;
+    let project = project_for_path(&cwd)
+        .ok_or_else(|| anyhow!("no project marker above {}", cwd.display()))?;
+    let client = Client::new();
+    let command_str = cmd.join(" ");
+    let resp = client.call(Request::AssignPort {
+        project: project.clone(),
+        preferred: None,
+        command: Some(command_str),
+    }).await?;
+    if !resp.ok {
+        anyhow::bail!("assign failed: {}", resp.error.unwrap_or_default());
+    }
+    let lease: LeaseInfo = serde_json::from_value(resp.payload.unwrap())?;
+    eprintln!("[portpilot] project={} port={} lease={}", project.name, lease.port, lease.lease_id);
+
+    let mut builder = Command::new(&cmd[0]);
+    builder.args(&cmd[1..])
+        .current_dir(&cwd)
+        .env("PORT", lease.port.to_string())
+        .env("PORTPILOT_PORT", lease.port.to_string())
+        .env("PORTPILOT_PROJECT", &project.name)
+        .env("PORTPILOT_LEASE", &lease.lease_id);
+
+    if detach {
+        let log_dir = std::env::temp_dir().join("portpilot-logs");
+        std::fs::create_dir_all(&log_dir)?;
+        let log_file = log_dir.join(format!("{}-{}.log", project.name, lease.port));
+        let out = std::fs::File::create(&log_file)?;
+        let err = out.try_clone()?;
+        builder.stdout(out).stderr(err).stdin(std::process::Stdio::null());
+        let mut child = match builder.spawn() {
+            Ok(child) => child,
+            Err(e) => {
+                let _ = client.call(Request::ReleaseLease { lease_id: lease.lease_id }).await;
+                return Err(e.into());
+            }
+        };
+        let pid = child.id().ok_or_else(|| anyhow!("spawned process has no pid"))?;
+        let recorded = client.call(Request::RecordLeasePid { lease_id: lease.lease_id.clone(), pid }).await;
+        if !matches!(recorded, Ok(ref response) if response.ok) {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            let _ = client.call(Request::ReleaseLease { lease_id: lease.lease_id }).await;
+            anyhow::bail!("daemon did not record child pid; child was stopped");
+        }
+        drop(child);
+        eprintln!("[portpilot] detached pid={} port={} log={}", pid, lease.port, log_file.display());
+        Ok(())
+    } else {
+        let mut child = match builder.spawn() {
+            Ok(child) => child,
+            Err(e) => {
+                let _ = client.call(Request::ReleaseLease { lease_id: lease.lease_id }).await;
+                return Err(e.into());
+            }
+        };
+        if let Some(pid) = child.id() {
+            let recorded = client.call(Request::RecordLeasePid { lease_id: lease.lease_id.clone(), pid }).await;
+            if !matches!(recorded, Ok(ref response) if response.ok) {
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+                let _ = client.call(Request::ReleaseLease { lease_id: lease.lease_id }).await;
+                anyhow::bail!("daemon did not record child pid; child was stopped");
+            }
+        }
+        let status = wait_for_child(&mut child).await?;
+        let _ = client.call(Request::ReleaseLease { lease_id: lease.lease_id }).await;
+        std::process::exit(status.code().unwrap_or(1));
+    }
+}
+
+/// Stop every managed lease belonging to a project.
+pub async fn down(project_arg: Option<String>, force: bool) -> Result<()> {
+    let client = Client::new();
+    let project = resolve_project(&client, project_arg).await?;
+    eprintln!("[portpilot] stopping project '{}'", project.name);
+    let resp = client.call(Request::ListLeases).await?;
+    if !resp.ok {
+        anyhow::bail!(resp.error.unwrap_or_default());
+    }
+    let leases: Vec<Lease> = serde_json::from_value(resp.payload.unwrap())?;
+    let mine: Vec<Lease> = leases.into_iter().filter(|l| l.project_id == project.id).collect();
+    if mine.is_empty() {
+        eprintln!("[portpilot] no active leases");
+        return Ok(());
+    }
+    let mut failed = false;
+    for lease in &mine {
+        eprintln!("  - port {} (pid {:?})", lease.port, lease.pid);
+        match client.call(Request::StopLease {
+            lease_id: lease.id.clone(),
+            force,
+            wait_ms: 3000,
+        }).await {
+            Ok(response) if response.ok => eprintln!("    {}", response.payload.unwrap_or_default()),
+            Ok(response) => {
+                failed = true;
+                eprintln!("    ! {}", response.error.unwrap_or_default());
+            }
+            Err(e) => {
+                failed = true;
+                eprintln!("    ! {e}");
+            }
+        }
+    }
+    if failed {
+        anyhow::bail!("one or more services could not be stopped");
+    }
+    eprintln!("[portpilot] done");
+    Ok(())
+}
+
+async fn resolve_project(client: &Client, arg: Option<String>) -> Result<Project> {
+    let resp = client.call(Request::ListProjects).await?;
+    if !resp.ok {
+        anyhow::bail!(resp.error.unwrap_or_default());
+    }
+    let projects: Vec<Project> = serde_json::from_value(resp.payload.unwrap())?;
+    if let Some(name) = arg {
+        projects.into_iter().find(|p| p.name == name)
+            .ok_or_else(|| anyhow!("project '{}' not found", name))
+    } else {
+        let cwd = std::env::current_dir()?;
+        let local = project_for_path(&cwd)
+            .ok_or_else(|| anyhow!("no project marker above {} (or pass project name)", cwd.display()))?;
+        projects.into_iter().find(|p| p.id == local.id)
+            .ok_or_else(|| anyhow!("project '{}' not registered yet — run portpilot up once", local.name))
+    }
 }
 
 /// `portpilot check <port>` — on-demand health probe.

@@ -55,6 +55,10 @@ pub struct Lease {
     pub id: String,
     pub project_id: String,
     pub port: u16,
+    #[serde(default)]
+    pub pid: Option<u32>,
+    #[serde(default)]
+    pub command: Option<String>,
     pub state: LeaseState,
     pub created_at: DateTime<Utc>,
     pub expires_at: DateTime<Utc>,

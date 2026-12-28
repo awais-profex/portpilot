@@ -114,29 +114,16 @@ async fn dispatch(req: Request, state: &Arc<SharedState>) -> Response {
             Ok(projects) => Response::ok(&projects),
             Err(e) => Response::err(e.to_string()),
         },
-        Request::AssignPort { project, preferred } => {
-            let bound: HashSet<u16> = state
-                .ports
-                .read()
-                .await
-                .iter()
-                .map(|p| p.port)
-                .collect();
+        Request::AssignPort { project, preferred, command } => {
             let _guard = state.assign_lock.lock().await;
-            // re-read bound inside the lock to avoid stale snapshot
-            let bound: HashSet<u16> = state
-                .ports
-                .read()
-                .await
-                .iter()
-                .map(|p| p.port)
-                .collect();
+            let bound: HashSet<u16> = state.ports.read().await.iter().map(|p| p.port).collect();
             match portpilot_core::assign::assign_port(
                 &state.registry,
                 &project,
                 &bound,
                 preferred,
-                300, // 5-min pending TTL
+                300,
+                command,
             ) {
                 Ok(info) => {
                     let _ = state.events.send(portpilot_core::model::Event::LeaseAssigned(
@@ -146,6 +133,76 @@ async fn dispatch(req: Request, state: &Arc<SharedState>) -> Response {
                 }
                 Err(e) => Response::err(e.to_string()),
             }
+        }
+        Request::RecordLeasePid { lease_id, pid } => {
+            match state.registry.set_lease_pid(&lease_id, pid) {
+                Ok(()) => Response::ok(&format!("pid {pid} recorded")),
+                Err(e) => Response::err(e.to_string()),
+            }
+        }
+        Request::StopLease { lease_id, force, wait_ms } => {
+            let lease = match state.registry.list_leases() {
+                Ok(leases) => match leases.into_iter().find(|l| l.id == lease_id) {
+                    Some(lease) => lease,
+                    None => return Response::err("lease not found"),
+                },
+                Err(e) => return Response::err(e.to_string()),
+            };
+            let Some(pid) = lease.pid else {
+                return Response::err("lease has no recorded pid");
+            };
+            let project_root = match state.registry.list_projects() {
+                Ok(projects) => match projects.into_iter().find(|p| p.id == lease.project_id) {
+                    Some(project) => project.root,
+                    None => return Response::err("lease project not found"),
+                },
+                Err(e) => return Response::err(e.to_string()),
+            };
+            let process_cwd = match std::fs::read_link(format!("/proc/{pid}/cwd")) {
+                Ok(path) => path,
+                Err(e) => {
+                    let bound = state.ports.read().await.iter().any(|p| p.port == lease.port);
+                    if !bound {
+                        let _ = state.registry.delete_lease(&lease.id);
+                        return Response::ok(&format!("process already exited (pid {pid})"));
+                    }
+                    return Response::err(format!("cannot verify pid {pid}: {e}"));
+                }
+            };
+            let expected = std::fs::canonicalize(&project_root).unwrap_or_else(|_| std::path::PathBuf::from(&project_root));
+            let actual = std::fs::canonicalize(&process_cwd).unwrap_or(process_cwd);
+            if actual != expected {
+                return Response::err(format!("refusing to signal pid {pid}: process cwd does not match project"));
+            }
+
+            let sig = if force { libc::SIGKILL } else { libc::SIGTERM };
+            let rc = unsafe { libc::kill(pid as i32, sig) };
+            if rc != 0 {
+                let err = std::io::Error::last_os_error();
+                let still_bound = state.ports.read().await.iter().any(|p| p.port == lease.port);
+                if still_bound {
+                    return Response::err(format!("kill pid {pid} failed: {err}"));
+                }
+                let _ = state.registry.delete_lease(&lease.id);
+                return Response::ok(&format!("process already stopped (pid {pid})"));
+            }
+
+            if wait_ms > 0 {
+                let deadline = tokio::time::Instant::now()
+                    + std::time::Duration::from_millis(wait_ms.min(30_000));
+                loop {
+                    let closed = !state.ports.read().await.iter().any(|p| p.port == lease.port);
+                    if closed {
+                        let _ = state.registry.delete_lease(&lease.id);
+                        return Response::ok(&format!("stopped pid {pid}"));
+                    }
+                    if tokio::time::Instant::now() >= deadline {
+                        return Response::ok(&format!("signal sent (port {} still bound)", lease.port));
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+            }
+            Response::ok(&format!("signal sent to pid {pid}"))
         }
         Request::ReleaseLease { lease_id } => {
             let port = state

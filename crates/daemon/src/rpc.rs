@@ -9,7 +9,14 @@ pub enum Request {
     Kill { port: u16, signal: KillSignal },
     Restart { port: u16 },
     ListProjects,
-    AssignPort { project: ProjectRef, preferred: Option<u16> },
+    AssignPort {
+        project: ProjectRef,
+        preferred: Option<u16>,
+        #[serde(default)]
+        command: Option<String>,
+    },
+    RecordLeasePid { lease_id: String, pid: u32 },
+    StopLease { lease_id: String, force: bool, wait_ms: u64 },
     ReleaseLease { lease_id: String },
     ListLeases,
     ProbePort { port: u16 },

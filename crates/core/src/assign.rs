@@ -25,6 +25,7 @@ pub fn assign_port(
     bound: &HashSet<u16>,
     preferred: Option<u16>,
     ttl_secs: i64,
+    command: Option<String>,
 ) -> Result<LeaseInfo> {
     // Ensure project exists
     registry.ensure_project(project)?;
@@ -61,7 +62,7 @@ pub fn assign_port(
             )
         })?;
 
-    let lease = registry.create_lease(&project.id, port, ttl_secs)?;
+    let lease = registry.create_lease(&project.id, port, ttl_secs, command)?;
     Ok(LeaseInfo {
         lease_id: lease.id,
         port,

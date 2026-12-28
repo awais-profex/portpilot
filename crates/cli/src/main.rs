@@ -26,6 +26,22 @@ enum Cmd {
         #[arg(last = true, required = true)]
         command: Vec<String>,
     },
+    /// Start a service with an automatically assigned port
+    Up {
+        /// Run in background and print pid/port
+        #[arg(short, long)]
+        detach: bool,
+        #[arg(last = true, required = true)]
+        command: Vec<String>,
+    },
+    /// Stop all managed services for a project
+    Down {
+        /// Project name (defaults to the current directory's project)
+        project: Option<String>,
+        /// Send SIGKILL instead of SIGTERM
+        #[arg(short, long)]
+        force: bool,
+    },
     /// Probe a port's health on demand
     Check { port: u16 },
     /// Interactive TUI (default)
@@ -40,6 +56,8 @@ async fn main() -> Result<()> {
         Some(Cmd::Whois { port }) => commands::whois(port).await,
         Some(Cmd::Kill { port, force }) => commands::kill(port, force).await,
         Some(Cmd::Run { command }) => commands::run(command).await,
+        Some(Cmd::Up { detach, command }) => commands::up(command, detach).await,
+        Some(Cmd::Down { project, force }) => commands::down(project, force).await,
         Some(Cmd::Check { port }) => commands::check(port).await,
         Some(Cmd::Tui) | None => tui::run().await,
     }

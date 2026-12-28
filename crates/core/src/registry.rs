@@ -57,6 +57,12 @@ impl Registry {
                 [],
             )?;
         }
+        if !cols.iter().any(|c| c == "pid") {
+            self.conn.execute("ALTER TABLE leases ADD COLUMN pid INTEGER", [])?;
+        }
+        if !cols.iter().any(|c| c == "command") {
+            self.conn.execute("ALTER TABLE leases ADD COLUMN command TEXT", [])?;
+        }
         Ok(())
     }
 
@@ -108,26 +114,6 @@ impl Registry {
 
     pub fn list_projects(&self) -> Result<Vec<Project>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id,name,root,expected_ports,last_command,created_at FROM projects"
-        )?;
-        let mut rows = stmt.query([])?;
-        let mut out = Vec::new();
-        while let Some(row) = rows.next()? {
-            out.push(Project {
-                id: row.get(0)?,
-                name: row.get(1)?,
-                root: row.get(2)?,
-                expected_ports: serde_json::from_str(&row.get::<_, String>(3)?)?,
-                last_command: row.get(4)?,
-                created_at: chrono::DateTime::parse_from_rfc3339(&row.get::<_, String>(5)?)?
-                    .with_timezone(&Utc),
-            });
-        }
-        Ok(out)
-    }
-
-    pub fn list_projects(&self) -> Result<Vec<Project>> {
-        let mut stmt = self.conn.prepare(
             "SELECT id,name,root,expected_ports,last_command,created_at FROM projects ORDER BY name"
         )?;
         let rows = stmt.query_map([], |r| {
@@ -157,23 +143,34 @@ impl Registry {
         Ok(out)
     }
 
-    pub fn create_lease(&self, project_id: &str, port: u16, ttl_secs: i64) -> Result<Lease> {
+    pub fn create_lease(
+        &self,
+        project_id: &str,
+        port: u16,
+        ttl_secs: i64,
+        command: Option<String>,
+    ) -> Result<Lease> {
         let now = Utc::now();
         let lease = Lease {
             id: Uuid::new_v4().to_string(),
             project_id: project_id.to_string(),
             port,
+            pid: None,
+            command,
             state: LeaseState::Pending,
             created_at: now,
             expires_at: now + chrono::Duration::seconds(ttl_secs),
         };
         self.conn.execute(
-            "INSERT INTO leases (id,project_id,port,state,created_at,expires_at) VALUES (?1,?2,?3,?4,?5,?6)",
+            "INSERT INTO leases (id,project_id,port,pid,command,state,created_at,expires_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
             params![
                 lease.id,
                 lease.project_id,
                 lease.port,
-                serde_json::to_string(&lease.state)?,
+                lease.pid,
+                lease.command,
+                serde_json::to_string(&lease.state)?.trim_matches('"'),
                 lease.created_at.to_rfc3339(),
                 lease.expires_at.to_rfc3339(),
             ],
@@ -183,24 +180,24 @@ impl Registry {
 
     pub fn list_leases(&self) -> Result<Vec<Lease>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id,project_id,port,state,created_at,expires_at FROM leases"
+            "SELECT id,project_id,port,pid,command,state,created_at,expires_at FROM leases",
         )?;
         let rows = stmt.query_map([], |row| {
-            let state_str: String = row.get(3)?;
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
                 row.get::<_, u16>(2)?,
-                state_str,
-                row.get::<_, String>(4)?,
+                row.get::<_, Option<u32>>(3)?,
+                row.get::<_, Option<String>>(4)?,
                 row.get::<_, String>(5)?,
+                row.get::<_, String>(6)?,
+                row.get::<_, String>(7)?,
             ))
         })?;
         let mut out = Vec::new();
-        for r in rows {
-            let (id, project_id, port, state_s, created_s, expires_s) = r?;
-            let state_clean = state_s.trim_matches('"');
-            let state = match state_clean {
+        for row in rows {
+            let (id, project_id, port, pid, command, state_s, created_s, expires_s) = row?;
+            let state = match state_s.trim_matches('"') {
                 "active" => LeaseState::Active,
                 _ => LeaseState::Pending,
             };
@@ -208,6 +205,8 @@ impl Registry {
                 id,
                 project_id,
                 port,
+                pid,
+                command,
                 state,
                 created_at: chrono::DateTime::parse_from_rfc3339(&created_s)
                     .map(|d| d.with_timezone(&Utc))
@@ -218,6 +217,15 @@ impl Registry {
             });
         }
         Ok(out)
+    }
+
+    pub fn set_lease_pid(&self, id: &str, pid: u32) -> Result<()> {
+        self.conn.execute("UPDATE leases SET pid=?1 WHERE id=?2", params![pid, id])?;
+        Ok(())
+    }
+
+    pub fn list_leases_for_project(&self, project_id: &str) -> Result<Vec<Lease>> {
+        Ok(self.list_leases()?.into_iter().filter(|l| l.project_id == project_id).collect())
     }
 
     pub fn set_lease_state(&self, id: &str, state: &LeaseState) -> Result<()> {
