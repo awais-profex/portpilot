@@ -1,8 +1,9 @@
 // crates/daemon/src/watcher.rs
 use anyhow::Result;
 use portpilot_core::health::{Health, ProbeConfig};
+use portpilot_core::docker::DockerInfo;
 use portpilot_core::model::{Event, LeaseState};
-use portpilot_core::project::project_for_pid;
+use portpilot_core::project::{project_for_pid, stable_id};
 use portpilot_core::scanner::{procfs::ProcfsScanner, PortScanner};
 use portpilot_core::Registry;
 use std::collections::{HashMap, HashSet};
@@ -18,6 +19,7 @@ pub struct SharedState {
     pub probe_config: ProbeConfig,
     pub orphans: RwLock<HashMap<u16, Option<u32>>>,
     pub event_log: Arc<portpilot_core::events::EventLog>,
+    pub docker: RwLock<HashMap<u16, DockerInfo>>,
 }
 
 pub async fn watch_loop(state: Arc<SharedState>, interval_ms: u64) {
@@ -38,6 +40,48 @@ pub async fn watch_loop(state: Arc<SharedState>, interval_ms: u64) {
                         }
                     }
                 }
+                // Enrich procfs entries and synthesize entries when Docker's published
+                // port is not represented by a visible docker-proxy socket.
+                let docker_map = state.docker.read().await.clone();
+                let mut present: HashSet<u16> = entries.iter().map(|entry| entry.port).collect();
+                for entry in &mut entries {
+                    if let Some(info) = docker_map.get(&entry.port) {
+                        entry.process_name = info.container_name.clone();
+                        entry.protocol = info.protocol.clone();
+                        if let (Some(wd), Some(project_name)) = (&info.working_dir, &info.compose_project) {
+                            entry.project = Some(portpilot_core::model::ProjectRef {
+                                id: format!("docker:{}", stable_id(wd)),
+                                name: project_name.clone(),
+                                root: wd.clone(),
+                            });
+                        }
+                        entry.docker = Some(info.clone());
+                    }
+                }
+                for (port, info) in &docker_map {
+                    if present.insert(*port) {
+                        let project = match (&info.working_dir, &info.compose_project) {
+                            (Some(wd), Some(project_name)) => Some(portpilot_core::model::ProjectRef {
+                                id: format!("docker:{}", stable_id(wd)),
+                                name: project_name.clone(),
+                                root: wd.clone(),
+                            }),
+                            _ => None,
+                        };
+                        entries.push(portpilot_core::model::PortEntry {
+                            port: *port,
+                            pid: None,
+                            process_name: info.container_name.clone(),
+                            bind_addr: std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
+                            protocol: info.protocol.clone(),
+                            project,
+                            started_at: None,
+                            health: None,
+                            orphan: false,
+                            docker: Some(info.clone()),
+                        });
+                    }
+                }
                 // Detect ports without a lease. If the registry query fails,
                 // skip this tick rather than reporting false-positive orphans.
                 let lease_ports = match state.registry.list_leases() {
@@ -52,7 +96,7 @@ pub async fn watch_loop(state: Arc<SharedState>, interval_ms: u64) {
                 let registry_available = lease_ports.is_some();
                 if let Some(lease_ports) = lease_ports {
                     for entry in &mut entries {
-                        entry.orphan = entry.port > 1024 && !lease_ports.contains(&entry.port);
+                        entry.orphan = entry.port > 1024 && !lease_ports.contains(&entry.port) && entry.docker.is_none();
                         if entry.orphan { next_orphans.insert(entry.port, entry.pid); }
                     }
                 }

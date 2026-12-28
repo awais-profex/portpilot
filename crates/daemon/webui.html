@@ -34,6 +34,7 @@
   .btn { background: #21262d; border: 1px solid #30363d; color: #c9d1d9; padding: 6px 10px; border-radius: 6px; cursor: pointer; font: inherit; font-size: 11px; }
   .btn:hover { border-color: #58a6ff; }
   .orphan-badge { display: inline-block; padding: 2px 6px; border-radius: 10px; background: #6e40c9; color: #fff; font-size: 10px; font-weight: 600; }
+  .docker-badge { display: inline-block; padding: 1px 6px; border-radius: 10px; background: #1f6feb; color: #fff; font-size: 10px; font-weight: 600; letter-spacing: .3px; margin-left: 6px; vertical-align: middle; }
   .modal { position: fixed; inset: 0; z-index: 10; background: #000a; display: flex; align-items: center; justify-content: center; padding: 24px; }
   .modal.hidden { display: none; }
   .modal-content { width: min(900px, 100%); max-height: 85vh; display: flex; flex-direction: column; background: #0d1117; border: 1px solid #30363d; border-radius: 10px; }
@@ -144,7 +145,7 @@ function render() {
     if (isFresh) fresh.delete(k);
     return `<tr${isFresh ? ' class="flash"' : ''}>
       <td class="port">${p.port}</td>
-      <td>${esc(p.process_name)}${p.orphan ? ' <span class="orphan-badge">ORPHAN</span>' : ''}</td>
+      <td>${esc(p.process_name)}${p.docker ? ` <span class="docker-badge" title="${esc(p.docker.image)}${p.docker.compose_service ? ' · ' + esc(p.docker.compose_service) : ''}">DOCKER</span>` : ''}${p.orphan ? ' <span class="orphan-badge">ORPHAN</span>' : ''}</td>
       <td class="pid">${p.pid ?? '—'}</td>
       <td class="project">${esc(p.project?.name ?? '—')}</td>
       <td class="bind">${esc(String(p.bind_addr))}</td>
@@ -228,6 +229,8 @@ function connectSSE() {
       } else if (ev.type === 'PortClosed') {
         ports = ports.filter(p => p.port !== ev.port);
         render();
+      } else if (ev.type === 'DockerDetected' || ev.type === 'DockerRemoved') {
+        refresh();
       } else if (ev.type === 'OrphanDetected') {
         refresh();
       } else if (ev.type === 'HealthUpdated') {
@@ -256,7 +259,7 @@ setInterval(refresh, 5000); // safety net
         <label>Filter <select id="events-filter">
           <option value="">All</option><option>PortOpened</option><option>PortClosed</option>
           <option>LeaseAssigned</option><option>LeaseReleased</option><option>HealthUpdated</option>
-          <option>OrphanDetected</option><option>ProjectRegistered</option><option>ScanTick</option>
+          <option>OrphanDetected</option><option>DockerDetected</option><option>DockerRemoved</option><option>ProjectRegistered</option><option>ScanTick</option>
         </select></label>
         <label>Limit <input type="number" id="events-limit" value="100" min="1" max="1000" style="width:75px"></label>
         <button id="events-refresh" class="btn" style="margin-left:auto">Refresh</button>
@@ -270,7 +273,7 @@ const eventsModal = document.getElementById('events-modal');
 const eventsBody = document.getElementById('events-body');
 const eventsFilter = document.getElementById('events-filter');
 const eventsLimit = document.getElementById('events-limit');
-const eventClass = { PortOpened:'port', PortClosed:'port', LeaseAssigned:'lease', LeaseReleased:'lease', HealthUpdated:'health', OrphanDetected:'orphan' };
+const eventClass = { PortOpened:'port', PortClosed:'port', LeaseAssigned:'lease', LeaseReleased:'lease', HealthUpdated:'health', OrphanDetected:'orphan', DockerDetected:'lease', DockerRemoved:'lease' };
 function summarizeLoggedEvent(ev) {
   switch (ev.type) {
     case 'PortOpened': return `port ${ev.port} · ${ev.process_name} · pid ${ev.pid ?? '—'} · ${ev.project?.name ?? '-'}`;
@@ -279,6 +282,8 @@ function summarizeLoggedEvent(ev) {
     case 'LeaseReleased': return `port ${ev.port} · lease ${String(ev.lease_id).slice(0,8)}…`;
     case 'HealthUpdated': return `port ${ev.port} · ${ev.health?.status ?? '—'}`;
     case 'OrphanDetected': return `port ${ev.port} · ${ev.process_name} · pid ${ev.pid ?? '—'} · ${ev.project?.name ?? '(unknown)'}`;
+    case 'DockerDetected': return `port ${ev.port} · ${ev.info?.container_name ?? 'container'} · ${ev.info?.image ?? ''}`;
+    case 'DockerRemoved': return `port ${ev.port} · container ${ev.container_id ?? ''}`;
     case 'ProjectRegistered': return ev.name;
     default: return JSON.stringify(ev);
   }

@@ -34,7 +34,7 @@ fn find_project_root(start: &Path) -> Option<std::path::PathBuf> {
 }
 
 /// Stable, deterministic project id (FNV-1a — independent of Rust version).
-fn stable_id(path: &str) -> String {
+pub fn stable_id(path: &str) -> String {
     let mut h: u64 = 0xcbf29ce484222325;
     for b in path.bytes() {
         h ^= b as u64;

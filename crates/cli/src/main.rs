@@ -75,6 +75,8 @@ enum Cmd {
     },
     /// Show bound ports not managed by PortPilot
     Orphans,
+    /// List Docker container-published ports
+    Docker,
     /// Interactive TUI (default)
     Tui,
 }
@@ -98,6 +100,7 @@ async fn main() -> Result<()> {
         Some(Cmd::Check { port }) => commands::check(port).await,
         Some(Cmd::Events { limit, event_type }) => commands::events(limit, event_type).await,
         Some(Cmd::Orphans) => commands::orphans().await,
+        Some(Cmd::Docker) => commands::docker().await,
         Some(Cmd::Env { cmd }) => match cmd.unwrap_or(EnvCmd::Show) {
             EnvCmd::Show => commands::env_show().await,
         },

@@ -1,6 +1,7 @@
 // lib.rs
 pub mod assign;
 pub mod error;
+pub mod docker;
 pub mod env_file;
 pub mod events;
 pub mod health;

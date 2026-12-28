@@ -1,4 +1,5 @@
 use crate::health::Health;
+use crate::docker::DockerInfo;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::net::IpAddr;
@@ -21,6 +22,8 @@ pub struct PortEntry {
     /// Daemon-enriched: bound port without a lease (ports > 1024).
     #[serde(default)]
     pub orphan: bool,
+    #[serde(default)]
+    pub docker: Option<DockerInfo>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -92,4 +95,6 @@ pub enum Event {
     /// Emitted only when a port transitions into orphan status.
     OrphanDetected { port: u16, pid: Option<u32>, process_name: String, project: Option<ProjectRef> },
     ScanTick { at: DateTime<Utc>, count: usize },
+    DockerDetected { port: u16, info: DockerInfo },
+    DockerRemoved { port: u16, container_id: String },
 }

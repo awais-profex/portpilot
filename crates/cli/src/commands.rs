@@ -36,21 +36,46 @@ pub async fn list(port_filter: Option<u16>) -> Result<()> {
         serde_json::from_value(resp.payload.unwrap())?;
 
     println!(
-        "{:<6} {:<10} {:<8} {:<15} {:<15} {:<10}",
-        "PORT", "PROCESS", "PID", "BIND", "PROJECT", "HEALTH"
+        "{:<6} {:<14} {:<8} {:<15} {:<18} {:<10} {}",
+        "PORT", "PROCESS", "PID", "BIND", "PROJECT", "HEALTH", "SRC"
     );
     for p in ports {
         if port_filter.map_or(true, |f| f == p.port) {
             println!(
-                "{:<6} {:<10} {:<8} {:<15} {:<15} {:<10}",
+                "{:<6} {:<14} {:<8} {:<15} {:<18} {:<10} {}",
                 p.port,
-                truncate(&p.process_name, 10),
+                truncate(&p.process_name, 14),
                 p.pid.map(|x| x.to_string()).unwrap_or("-".into()),
                 p.bind_addr,
-                truncate(p.project.as_ref().map(|x| x.name.as_str()).unwrap_or("-"), 15),
+                truncate(p.project.as_ref().map(|x| x.name.as_str()).unwrap_or("-"), 18),
                 fmt_health(p.health.as_ref()),
+                if p.docker.is_some() { "docker" } else { "-" },
             );
         }
+    }
+    Ok(())
+}
+
+pub async fn docker() -> Result<()> {
+    let client = Client::new();
+    let response = client.call(Request::ListPorts).await?;
+    if !response.ok { anyhow::bail!(response.error.unwrap_or_default()); }
+    let ports: Vec<PortEntry> = serde_json::from_value(response.payload.unwrap())?;
+    let docker_ports: Vec<&PortEntry> = ports.iter().filter(|port| port.docker.is_some()).collect();
+    if docker_ports.is_empty() {
+        println!("no docker containers with published ports");
+        return Ok(());
+    }
+    println!("{:<6} {:<24} {:<20} {:<10} {:<18} {}", "PORT", "CONTAINER", "IMAGE", "SERVICE", "PROJECT", "HEALTH");
+    for port in docker_ports {
+        let info = port.docker.as_ref().expect("filtered Docker entry");
+        println!("{:<6} {:<24} {:<20} {:<10} {:<18} {}",
+            port.port,
+            truncate(&info.container_name, 24),
+            truncate(&info.image, 20),
+            truncate(info.compose_service.as_deref().unwrap_or("-"), 10),
+            truncate(info.compose_project.as_deref().unwrap_or("-"), 18),
+            fmt_health(port.health.as_ref()));
     }
     Ok(())
 }
@@ -469,6 +494,8 @@ fn event_type_name(event: &Event) -> &'static str {
         Event::HealthUpdated { .. } => "HealthUpdated",
         Event::OrphanDetected { .. } => "OrphanDetected",
         Event::ScanTick { .. } => "ScanTick",
+        Event::DockerDetected { .. } => "DockerDetected",
+        Event::DockerRemoved { .. } => "DockerRemoved",
     }
 }
 
@@ -486,5 +513,8 @@ fn summarize_event(event: &Event) -> String {
             "ORPHAN  port={} proc={} pid={:?} project={}", port, process_name, pid,
             project.as_ref().map(|project| project.name.as_str()).unwrap_or("(unknown)")),
         Event::ScanTick { at, count } => format!("TICK    at={} count={}", at.to_rfc3339(), count),
+        Event::DockerDetected { port, info } => format!("DOCKER+  port={} container={} image={} project={}",
+            port, info.container_name, info.image, info.compose_project.as_deref().unwrap_or("-")),
+        Event::DockerRemoved { port, container_id } => format!("DOCKER-  port={} container={}", port, container_id),
     }
 }

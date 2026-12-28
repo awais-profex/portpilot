@@ -3,6 +3,7 @@ mod server;
 mod watcher;
 mod web;
 mod health;
+mod docker_task;
 
 use anyhow::Result;
 use portpilot_core::health::ProbeConfig;
@@ -35,6 +36,7 @@ async fn main() -> Result<()> {
         probe_config: ProbeConfig::default(),
         orphans: RwLock::new(HashMap::new()),
         event_log: Arc::clone(&event_log),
+        docker: RwLock::new(HashMap::new()),
     });
 
     // Subscribe before the watcher starts so early events are persisted.
@@ -53,6 +55,14 @@ async fn main() -> Result<()> {
                     Err(broadcast::error::RecvError::Closed) => break,
                 }
             }
+        });
+    }
+
+    // Docker scanner runs independently from the fast procfs watcher.
+    {
+        let st = Arc::clone(&state);
+        tokio::spawn(async move {
+            docker_task::docker_loop(st, std::time::Duration::from_secs(5)).await;
         });
     }
 
