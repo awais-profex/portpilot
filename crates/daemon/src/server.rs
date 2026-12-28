@@ -197,7 +197,7 @@ async fn dispatch(req: Request, state: &Arc<SharedState>) -> Response {
                         return Response::ok(&format!("stopped pid {pid}"));
                     }
                     if tokio::time::Instant::now() >= deadline {
-                        return Response::ok(&format!("signal sent (port {} still bound)", lease.port));
+                        return Response::err(format!("signal sent, but port {} is still bound after timeout", lease.port));
                     }
                     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                 }
