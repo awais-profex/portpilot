@@ -19,6 +19,7 @@ pub enum Request {
     StopLease { lease_id: String, force: bool, wait_ms: u64 },
     ReleaseLease { lease_id: String },
     ListLeases,
+    ListEvents { limit: usize },
     ProbePort { port: u16 },
     Subscribe,
     Ping,

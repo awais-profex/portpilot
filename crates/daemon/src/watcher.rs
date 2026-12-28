@@ -16,6 +16,8 @@ pub struct SharedState {
     pub assign_lock: Mutex<()>,
     pub health: RwLock<HashMap<u16, Health>>,
     pub probe_config: ProbeConfig,
+    pub orphans: RwLock<HashMap<u16, Option<u32>>>,
+    pub event_log: Arc<portpilot_core::events::EventLog>,
 }
 
 pub async fn watch_loop(state: Arc<SharedState>, interval_ms: u64) {
@@ -36,19 +38,43 @@ pub async fn watch_loop(state: Arc<SharedState>, interval_ms: u64) {
                         }
                     }
                 }
-                // diff against previous to emit open/close events
+                // Detect ports without a lease. If the registry query fails,
+                // skip this tick rather than reporting false-positive orphans.
+                let lease_ports = match state.registry.list_leases() {
+                    Ok(leases) => Some(leases.into_iter().map(|lease| lease.port).collect::<HashSet<u16>>()),
+                    Err(error) => {
+                        tracing::warn!("orphan detection skipped; lease query failed: {error}");
+                        None
+                    }
+                };
+                let prev_orphans = state.orphans.read().await.clone();
+                let mut next_orphans = HashMap::new();
+                let registry_available = lease_ports.is_some();
+                if let Some(lease_ports) = lease_ports {
+                    for entry in &mut entries {
+                        entry.orphan = entry.port > 1024 && !lease_ports.contains(&entry.port);
+                        if entry.orphan { next_orphans.insert(entry.port, entry.pid); }
+                    }
+                }
+
                 let prev = state.ports.read().await.clone();
                 emit_diff(&state.events, &prev, &entries);
+
+                for entry in &entries {
+                    if entry.orphan && prev_orphans.get(&entry.port) != Some(&entry.pid) {
+                        let _ = state.events.send(Event::OrphanDetected {
+                            port: entry.port, pid: entry.pid,
+                            process_name: entry.process_name.clone(),
+                            project: entry.project.clone(),
+                        });
+                        tracing::info!("orphan detected: port {} ({}) pid={:?}", entry.port, entry.process_name, entry.pid);
+                    }
+                }
+
+                if registry_available { *state.orphans.write().await = next_orphans; }
                 *state.ports.write().await = entries;
 
-                // reap leases: promote Pending→Active when bound, release when closed/expired
-                let bound: HashSet<u16> = state
-                    .ports
-                    .read()
-                    .await
-                    .iter()
-                    .map(|p| p.port)
-                    .collect();
+                let bound: HashSet<u16> = state.ports.read().await.iter().map(|p| p.port).collect();
                 reap_leases(&state, &bound).await;
             }
             Err(e) => tracing::warn!("scan failed: {e}"),

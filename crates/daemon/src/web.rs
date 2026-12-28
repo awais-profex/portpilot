@@ -1,6 +1,6 @@
 use anyhow::Result;
 use axum::{
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::StatusCode,
     response::{sse, Html, IntoResponse, Response, Sse},
     routing::{get, post},
@@ -27,6 +27,7 @@ pub async fn run(port: u16, state: Arc<SharedState>) -> Result<()> {
         .route("/api/ports/:port/kill", post(kill_port))
         .route("/api/projects", get(list_projects))
         .route("/api/events", get(sse_events))
+        .route("/api/events/history", get(events_history))
         .with_state(state);
 
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
@@ -116,4 +117,15 @@ async fn sse_events(
             .interval(Duration::from_secs(15))
             .text("keep-alive"),
     )
+}
+
+async fn events_history(
+    State(state): State<Arc<SharedState>>,
+    Query(params): Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    let limit = params.get("limit").and_then(|v| v.parse::<usize>().ok()).unwrap_or(100).min(1000);
+    match state.event_log.read_recent(limit) {
+        Ok(events) => Json(events).into_response(),
+        Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response(),
+    }
 }

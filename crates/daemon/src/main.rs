@@ -6,6 +6,7 @@ mod health;
 
 use anyhow::Result;
 use portpilot_core::health::ProbeConfig;
+use portpilot_core::events::EventLog;
 use portpilot_core::Registry;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -22,6 +23,7 @@ async fn main() -> Result<()> {
     let data_dir = dirs::data_dir().unwrap_or_else(|| PathBuf::from(".")).join("portpilot");
     std::fs::create_dir_all(&data_dir)?;
     let registry = Arc::new(Registry::open(&data_dir.join("registry.db"))?);
+    let event_log = Arc::new(EventLog::new(data_dir.join("events.jsonl")));
 
     let (tx, _rx) = broadcast::channel(256);
     let state = Arc::new(SharedState {
@@ -31,7 +33,28 @@ async fn main() -> Result<()> {
         assign_lock: Mutex::new(()),
         health: RwLock::new(HashMap::new()),
         probe_config: ProbeConfig::default(),
+        orphans: RwLock::new(HashMap::new()),
+        event_log: Arc::clone(&event_log),
     });
+
+    // Subscribe before the watcher starts so early events are persisted.
+    {
+        let mut rx = state.events.subscribe();
+        let log = Arc::clone(&event_log);
+        tokio::spawn(async move {
+            loop {
+                match rx.recv().await {
+                    Ok(event) => if let Err(error) = log.append(&event) {
+                        tracing::warn!("event log write failed: {error}");
+                    },
+                    Err(broadcast::error::RecvError::Lagged(count)) => {
+                        tracing::warn!("event log subscriber lagged: dropped {count} events");
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        });
+    }
 
     let sock = data_dir.join("portpilot.sock").to_string_lossy().to_string();
 

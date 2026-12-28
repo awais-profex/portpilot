@@ -235,6 +235,10 @@ async fn dispatch(req: Request, state: &Arc<SharedState>) -> Response {
                 Err(e) => Response::err(e.to_string()),
             }
         }
+        Request::ListEvents { limit } => match state.event_log.read_recent(limit.min(1000)) {
+            Ok(events) => Response::ok(&events),
+            Err(error) => Response::err(error.to_string()),
+        },
         Request::ListLeases => match state.registry.list_leases() {
             Ok(leases) => Response::ok(&leases),
             Err(e) => Response::err(e.to_string()),
