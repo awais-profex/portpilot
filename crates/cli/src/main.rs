@@ -70,7 +70,7 @@ enum Cmd {
     Events {
         #[arg(short, long, default_value = "50")]
         limit: usize,
-        #[arg(long)]
+        #[arg(long = "type")]
         event_type: Option<String>,
     },
     /// Show bound ports not managed by PortPilot
