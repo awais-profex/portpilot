@@ -30,6 +30,26 @@
   }
   input[type="text"]:focus { outline: none; border-color: #58a6ff; }
   .count { color: #8b949e; font-size: 12px; }
+  .btn-group { display: flex; gap: 6px; margin-left: auto; }
+  .btn { background: #21262d; border: 1px solid #30363d; color: #c9d1d9; padding: 6px 10px; border-radius: 6px; cursor: pointer; font: inherit; font-size: 11px; }
+  .btn:hover { border-color: #58a6ff; }
+  .orphan-badge { display: inline-block; padding: 2px 6px; border-radius: 10px; background: #6e40c9; color: #fff; font-size: 10px; font-weight: 600; }
+  .modal { position: fixed; inset: 0; z-index: 10; background: #000a; display: flex; align-items: center; justify-content: center; padding: 24px; }
+  .modal.hidden { display: none; }
+  .modal-content { width: min(900px, 100%); max-height: 85vh; display: flex; flex-direction: column; background: #0d1117; border: 1px solid #30363d; border-radius: 10px; }
+  .modal-header, .modal-controls { display: flex; align-items: center; gap: 12px; padding: 12px 18px; border-bottom: 1px solid #21262d; }
+  .modal-header h2 { margin: 0; font-size: 14px; color: #58a6ff; }
+  .modal-close { margin-left: auto; border: 0; background: transparent; color: #8b949e; font-size: 22px; cursor: pointer; }
+  .modal-controls label { display: flex; align-items: center; gap: 6px; color: #8b949e; font-size: 11px; }
+  .modal-controls select, .modal-controls input { background: #161b22; color: #c9d1d9; border: 1px solid #30363d; border-radius: 5px; padding: 5px; font: inherit; }
+  .events-list { overflow: auto; padding: 8px 18px; font-size: 11px; max-height: 60vh; min-height: 160px; font-family: ui-monospace, monospace; }
+  .events-row { display: flex; gap: 12px; padding: 4px 0; border-bottom: 1px solid #21262d; }
+  .events-ts { color: #6e7681; min-width: 145px; }
+  .events-type { min-width: 125px; font-weight: 600; }
+  .events-type.orphan { color: #a371f7; }
+  .events-type.lease { color: #58a6ff; }
+  .events-type.health { color: #3fb950; }
+  .events-body { color: #8b949e; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   table { width: 100%; border-collapse: collapse; }
   thead th {
     text-align: left; padding: 10px 24px; color: #8b949e;
@@ -78,6 +98,7 @@
   <div class="toolbar">
     <input type="text" id="filter" placeholder="filter port, process, project…">
     <span class="count" id="count">—</span>
+    <div class="btn-group"><button id="events-btn" class="btn">📜 Events</button></div>
   </div>
   <table>
     <thead><tr>
@@ -123,7 +144,7 @@ function render() {
     if (isFresh) fresh.delete(k);
     return `<tr${isFresh ? ' class="flash"' : ''}>
       <td class="port">${p.port}</td>
-      <td>${esc(p.process_name)}</td>
+      <td>${esc(p.process_name)}${p.orphan ? ' <span class="orphan-badge">ORPHAN</span>' : ''}</td>
       <td class="pid">${p.pid ?? '—'}</td>
       <td class="project">${esc(p.project?.name ?? '—')}</td>
       <td class="bind">${esc(String(p.bind_addr))}</td>
@@ -207,6 +228,8 @@ function connectSSE() {
       } else if (ev.type === 'PortClosed') {
         ports = ports.filter(p => p.port !== ev.port);
         render();
+      } else if (ev.type === 'OrphanDetected') {
+        refresh();
       } else if (ev.type === 'HealthUpdated') {
         const p = ports.find(x => x.port === ev.port);
         if (p) { p.health = ev.health; render(); }
@@ -225,5 +248,64 @@ refresh();
 connectSSE();
 setInterval(refresh, 5000); // safety net
 </script>
+
+  <div id="events-modal" class="modal hidden">
+    <div class="modal-content">
+      <div class="modal-header"><h2>Event Log</h2><button class="modal-close" aria-label="close">×</button></div>
+      <div class="modal-controls">
+        <label>Filter <select id="events-filter">
+          <option value="">All</option><option>PortOpened</option><option>PortClosed</option>
+          <option>LeaseAssigned</option><option>LeaseReleased</option><option>HealthUpdated</option>
+          <option>OrphanDetected</option><option>ProjectRegistered</option><option>ScanTick</option>
+        </select></label>
+        <label>Limit <input type="number" id="events-limit" value="100" min="1" max="1000" style="width:75px"></label>
+        <button id="events-refresh" class="btn" style="margin-left:auto">Refresh</button>
+      </div>
+      <div id="events-body" class="events-list">Loading…</div>
+    </div>
+  </div>
+
+<script>
+const eventsModal = document.getElementById('events-modal');
+const eventsBody = document.getElementById('events-body');
+const eventsFilter = document.getElementById('events-filter');
+const eventsLimit = document.getElementById('events-limit');
+const eventClass = { PortOpened:'port', PortClosed:'port', LeaseAssigned:'lease', LeaseReleased:'lease', HealthUpdated:'health', OrphanDetected:'orphan' };
+function summarizeLoggedEvent(ev) {
+  switch (ev.type) {
+    case 'PortOpened': return `port ${ev.port} · ${ev.process_name} · pid ${ev.pid ?? '—'} · ${ev.project?.name ?? '-'}`;
+    case 'PortClosed': return `port ${ev.port} · pid ${ev.pid ?? '—'}`;
+    case 'LeaseAssigned': return `port ${ev.port} · lease ${String(ev.lease_id).slice(0,8)}…`;
+    case 'LeaseReleased': return `port ${ev.port} · lease ${String(ev.lease_id).slice(0,8)}…`;
+    case 'HealthUpdated': return `port ${ev.port} · ${ev.health?.status ?? '—'}`;
+    case 'OrphanDetected': return `port ${ev.port} · ${ev.process_name} · pid ${ev.pid ?? '—'} · ${ev.project?.name ?? '(unknown)'}`;
+    case 'ProjectRegistered': return ev.name;
+    default: return JSON.stringify(ev);
+  }
+}
+async function loadEvents() {
+  eventsBody.textContent = 'Loading…';
+  try {
+    const limit = Math.max(1, Math.min(1000, Number(eventsLimit.value) || 100));
+    const response = await fetch(`/api/events/history?limit=${limit}`);
+    if (!response.ok) throw new Error(await response.text());
+    const events = await response.json();
+    const filter = eventsFilter.value;
+    const shown = filter ? events.filter(item => item.event.type === filter) : events;
+    if (!shown.length) { eventsBody.textContent = '(no events)'; return; }
+    eventsBody.innerHTML = shown.map(item => {
+      const type = item.event.type;
+      const cls = eventClass[type] || 'port';
+      return `<div class="events-row"><span class="events-ts">${new Date(item.ts).toLocaleString()}</span><span class="events-type ${cls}">${esc(type)}</span><span class="events-body">${esc(summarizeLoggedEvent(item.event))}</span></div>`;
+    }).join('');
+  } catch (error) { eventsBody.textContent = 'Error: ' + error.message; }
+}
+document.getElementById('events-btn').addEventListener('click', () => { eventsModal.classList.remove('hidden'); loadEvents(); });
+eventsModal.querySelector('.modal-close').addEventListener('click', () => eventsModal.classList.add('hidden'));
+eventsModal.addEventListener('click', event => { if (event.target === eventsModal) eventsModal.classList.add('hidden'); });
+document.getElementById('events-refresh').addEventListener('click', loadEvents);
+eventsFilter.addEventListener('change', loadEvents);
+</script>
+
 </body>
 </html>
