@@ -9,6 +9,7 @@ use anyhow::{anyhow, Result};
 use tokio::process::Command;
 use std::collections::{HashMap, HashSet};
 use crate::git_hooks;
+use crate::ide;
 use std::time::{Duration, Instant};
 use portpilot_core::project::stable_id;
 
@@ -671,6 +672,42 @@ pub async fn down(project_arg: Option<String>, force: bool) -> Result<()> {
                 let leases: Vec<Lease> = serde_json::from_value(response.payload.unwrap_or_default())?;
                 for lease in leases.into_iter().filter(|lease| lease.project_id == project.id && lease.docker_container.is_none()) {
                     did_something = true;
+                    if lease.pid.is_none() {
+                        let bound = match client.call(Request::ListPorts).await {
+                            Ok(response) if response.ok => {
+                                let current: Vec<PortEntry> = serde_json::from_value(response.payload.unwrap_or_default())?;
+                                current.iter().any(|entry| entry.port == lease.port)
+                            }
+                            Ok(response) => { failed = true; eprintln!("    ! port lookup: {}", response.error.unwrap_or_default()); continue; }
+                            Err(error) => { failed = true; eprintln!("    ! port lookup: {error}"); continue; }
+                        };
+                        if !bound {
+                            eprintln!("  releasing unbound claimed lease port {}", lease.port);
+                            match client.call(Request::ReleaseLease { lease_id: lease.id }).await {
+                                Ok(result) if result.ok => eprintln!("    ✓ released"),
+                                Ok(result) => { failed = true; eprintln!("    ! {}", result.error.unwrap_or_default()); }
+                                Err(error) => { failed = true; eprintln!("    ! rpc error: {error}"); }
+                            }
+                            continue;
+                        }
+                        eprintln!("  stopping claimed lease port {}", lease.port);
+                        match client.call(Request::Kill {
+                            port: lease.port,
+                            signal: if force { KillSignal::Kill } else { KillSignal::Term },
+                        }).await {
+                            Ok(result) if result.ok => {
+                                eprintln!("    ✓ {}", result.payload.unwrap_or_default());
+                                match client.call(Request::ReleaseLease { lease_id: lease.id }).await {
+                                    Ok(released) if released.ok => {}
+                                    Ok(released) => { failed = true; eprintln!("    ! lease release: {}", released.error.unwrap_or_default()); }
+                                    Err(error) => { failed = true; eprintln!("    ! lease release rpc error: {error}"); }
+                                }
+                            }
+                            Ok(result) => { failed = true; eprintln!("    ! {}", result.error.unwrap_or_default()); }
+                            Err(error) => { failed = true; eprintln!("    ! rpc error: {error}"); }
+                        }
+                        continue;
+                    }
                     eprintln!("  stopping lease port {} (pid {:?})", lease.port, lease.pid);
                     match client.call(Request::StopLease {
                         lease_id: lease.id, force, wait_ms: 3000,
@@ -1188,5 +1225,161 @@ async fn git_check_inner(quiet: bool) -> Result<()> {
     if conflicts > 0 {
         eprintln!("[portpilot] {} conflict(s) — your dev server may fail to start", conflicts);
     }
+    Ok(())
+}
+
+
+pub async fn claim(write_env: bool, explicit_port: Option<u16>) -> Result<()> {
+    let cwd = std::env::current_dir()?;
+    let project = project_for_path(&cwd)
+        .ok_or_else(|| anyhow!("no project marker above {}", cwd.display()))?;
+    let client = Client::new();
+
+    let leases_response = client.call(Request::ListLeases).await?;
+    if !leases_response.ok {
+        anyhow::bail!("lease lookup failed: {}", leases_response.error.unwrap_or_default());
+    }
+    let leases: Vec<Lease> = serde_json::from_value(leases_response.payload.unwrap_or_default())?;
+    if let Some(existing) = leases.iter().find(|lease| lease.project_id == project.id && lease.docker_container.is_none()) {
+        if write_env {
+            write_env_port(&std::path::Path::new(&project.root).join(".env"), existing.port)?;
+        }
+        println!("{}", existing.port);
+        return Ok(());
+    }
+
+    let preferred = explicit_port.or_else(|| {
+        resolve_preferred_port(std::path::Path::new(&project.root)).map(|(port, _)| port)
+    });
+    let response = client.call(Request::AssignPort {
+        project: project.clone(),
+        preferred,
+        command: Some("IDE debug port claim".to_owned()),
+    }).await?;
+    if !response.ok { anyhow::bail!("assign failed: {}", response.error.unwrap_or_default()); }
+    let lease: LeaseInfo = serde_json::from_value(
+        response.payload.ok_or_else(|| anyhow!("assign response had no payload"))?
+    )?;
+    if let Some(warning) = &lease.warning { eprintln!("[portpilot] ⚠ {warning}"); }
+    if write_env {
+        write_env_port(&std::path::Path::new(&project.root).join(".env"), lease.port)?;
+    }
+    println!("{}", lease.port);
+    Ok(())
+}
+
+pub async fn project_port(project_arg: Option<String>, exit_code: bool) -> Result<()> {
+    let client = Client::new();
+    let cwd = std::env::current_dir()?;
+    let (project_id, project_root, project_name) = if let Some(name) = project_arg {
+        let response = client.call(Request::ListProjects).await?;
+        if !response.ok { anyhow::bail!("{}", response.error.unwrap_or_default()); }
+        let projects: Vec<Project> = serde_json::from_value(response.payload.unwrap_or_default())?;
+        let found = projects.into_iter().find(|project| project.name == name)
+            .ok_or_else(|| anyhow!("project '{}' not found", name))?;
+        (found.id, found.root, found.name)
+    } else {
+        let local = project_for_path(&cwd)
+            .ok_or_else(|| anyhow!("no project marker above {}", cwd.display()))?;
+        (local.id, local.root, local.name)
+    };
+
+    if let Ok(response) = client.call(Request::ListLeases).await {
+        if response.ok {
+            if let Ok(leases) = serde_json::from_value::<Vec<Lease>>(response.payload.unwrap_or_default()) {
+                if let Some(lease) = leases.iter().find(|lease| lease.project_id == project_id) {
+                    println!("{}", lease.port);
+                    return Ok(());
+                }
+            }
+        }
+    }
+    if let Some((port, _source)) = resolve_preferred_port(std::path::Path::new(&project_root)) {
+        println!("{port}");
+        return Ok(());
+    }
+    if exit_code { anyhow::bail!("no port assigned or configured for '{}'", project_name); }
+    Ok(())
+}
+
+pub async fn ide_vscode_init(dev_cmd: Option<String>, _force: bool) -> Result<()> {
+    let cwd = std::env::current_dir()?;
+    let path = ide::tasks_json_path(&cwd);
+    std::fs::create_dir_all(path.parent().expect("tasks.json parent"))?;
+    let existing = if path.exists() {
+        let content = std::fs::read_to_string(&path)?;
+        Some(serde_json::from_str(&content)
+            .map_err(|error| anyhow!("tasks.json is not valid JSON: {error}"))?)
+    } else { None };
+    let tasks = ide::vscode_tasks(dev_cmd.as_deref());
+    let count = tasks.len();
+    let merged = ide::merge_tasks_json(existing, tasks);
+    let serialized = serde_json::to_string_pretty(&merged)?;
+    let temp_path = path.with_extension("json.portpilot-tmp");
+    std::fs::write(&temp_path, format!("{serialized}\n"))?;
+    std::fs::rename(&temp_path, &path)?;
+
+    eprintln!("[portpilot] wrote {}", path.display());
+    eprintln!("[portpilot] {count} PortPilot task(s) available in VS Code: Terminal -> Run Task");
+    if dev_cmd.is_none() {
+        eprintln!();
+        eprintln!("[portpilot] edit the start dev server task in .vscode/tasks.json and replace its echo placeholder");
+        eprintln!("[portpilot] example: portpilot up -d -- npm run dev");
+    }
+    eprintln!();
+    eprintln!("[portpilot] for F5 debug workflows:");
+    eprintln!("  1. Set \"envFile\": \"\${workspaceFolder}/.env\" in .vscode/launch.json");
+    eprintln!("  2. Set \"preLaunchTask\": \"portpilot: claim port (for debug)\"");
+    eprintln!("  3. Press F5 — PortPilot claims the port and updates .env");
+    Ok(())
+}
+
+pub async fn ide_vscode_status() -> Result<()> {
+    let cwd = std::env::current_dir()?;
+    let path = ide::tasks_json_path(&cwd);
+    println!("workspace:   {}", cwd.display());
+    println!("tasks.json:  {}", path.display());
+    if !path.exists() {
+        println!("status:      not installed");
+        println!();
+        println!("Install with:  portpilot ide vscode init");
+        return Ok(());
+    }
+    let content = std::fs::read_to_string(&path)?;
+    let root: serde_json::Value = serde_json::from_str(&content)
+        .map_err(|error| anyhow!("tasks.json is not valid JSON: {error}"))?;
+    let total = root.get("tasks").and_then(|value| value.as_array()).map(Vec::len).unwrap_or(0);
+    let ours = ide::count_portpilot_tasks(&root);
+    println!("status:      {}", if ours > 0 { "installed ✓" } else { "no portpilot tasks" });
+    println!("total tasks: {total}");
+    println!("portpilot:   {ours}");
+    if let Some(tasks) = root.get("tasks").and_then(|value| value.as_array()) {
+        for task in tasks {
+            if let Some(label) = task.get("label").and_then(|value| value.as_str()) {
+                if label.starts_with("portpilot:") { println!("  - {label}"); }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub async fn ide_vscode_remove() -> Result<()> {
+    let cwd = std::env::current_dir()?;
+    let path = ide::tasks_json_path(&cwd);
+    if !path.exists() {
+        eprintln!("[portpilot] no tasks.json found — nothing to remove");
+        return Ok(());
+    }
+    let content = std::fs::read_to_string(&path)?;
+    let mut root: serde_json::Value = serde_json::from_str(&content)
+        .map_err(|error| anyhow!("tasks.json is not valid JSON: {error}"))?;
+    let removed = ide::remove_portpilot_tasks(&mut root);
+    if removed > 0 {
+        let serialized = serde_json::to_string_pretty(&root)?;
+        let temp_path = path.with_extension("json.portpilot-tmp");
+        std::fs::write(&temp_path, format!("{serialized}\n"))?;
+        std::fs::rename(&temp_path, &path)?;
+    }
+    eprintln!("[portpilot] removed {removed} task(s) from {}", path.display());
     Ok(())
 }
