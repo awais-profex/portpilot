@@ -92,6 +92,10 @@ pub async fn watch_loop(state: Arc<SharedState>, interval_ms: u64) {
                         });
                     }
                 }
+                // Auto-lease Compose ports before orphan detection so the same
+                // scan sees the new leases and does not report false orphans.
+                auto_lease_docker_ports(&state, &entries).await;
+
                 // Detect ports without a lease. If the registry query fails,
                 // skip this tick rather than reporting false-positive orphans.
                 let lease_ports = match state.registry.list_leases() {
@@ -106,7 +110,13 @@ pub async fn watch_loop(state: Arc<SharedState>, interval_ms: u64) {
                 let registry_available = lease_ports.is_some();
                 if let Some(lease_ports) = lease_ports {
                     for entry in &mut entries {
-                        entry.orphan = entry.port > 1024 && !lease_ports.contains(&entry.port) && entry.docker.is_none();
+                        entry.orphan = entry.port > 1024
+                            && !lease_ports.contains(&entry.port)
+                            && entry.docker.is_none()
+                            // docker-proxy can appear before the Docker scanner's next
+                            // enrichment pass; avoid transient false-positive orphans.
+                            && !entry.process_name.contains("docker")
+                            && !entry.process_name.contains("containerd");
                         if entry.orphan { next_orphans.insert(entry.port, entry.pid); }
                     }
                 }
@@ -134,6 +144,77 @@ pub async fn watch_loop(state: Arc<SharedState>, interval_ms: u64) {
                 reap_leases(&state, &bound).await;
             }
             Err(e) => tracing::warn!("scan failed: {e}"),
+        }
+    }
+}
+
+
+/// Auto-create leases for Docker Compose-published ports.
+///
+/// Runs after Docker enrichment and before orphan detection. The lock makes
+/// this idempotent with RegisterDockerLease and other lease-creation paths.
+async fn auto_lease_docker_ports(
+    state: &Arc<SharedState>,
+    entries: &[portpilot_core::model::PortEntry],
+) {
+    let has_candidates = entries.iter().any(|entry| {
+        entry.docker.as_ref().and_then(|docker| docker.compose_project.as_ref()).is_some()
+    });
+    if !has_candidates {
+        return;
+    }
+
+    let _guard = state.assign_lock.lock().await;
+    let existing = match state.registry.list_leases() {
+        Ok(leases) => leases,
+        Err(error) => {
+            tracing::warn!("auto-lease skipped; lease query failed: {error}");
+            return;
+        }
+    };
+    let mut existing_ports: HashSet<u16> = existing.iter().map(|lease| lease.port).collect();
+
+    for entry in entries {
+        let Some(docker) = &entry.docker else { continue };
+        let Some(compose_project) = &docker.compose_project else { continue };
+        let Some(project) = &entry.project else { continue };
+        if existing_ports.contains(&entry.port) {
+            continue;
+        }
+
+        // Resolve by root because a native project may already own this root.
+        let actual_project_id = state.registry.get_by_root(&project.root)
+            .ok().flatten().map(|registered| registered.id)
+            .unwrap_or_else(|| project.id.clone());
+
+        let command = format!("docker compose -p {compose_project} up -d");
+        match state.registry.create_active_lease(
+            &actual_project_id,
+            entry.port,
+            Some(command),
+            Some(docker.container_name.clone()),
+        ) {
+            Ok(lease) => {
+                // Update immediately so duplicate scanner rows cannot create
+                // a second lease for the same host port during this tick.
+                existing_ports.insert(entry.port);
+                let info = portpilot_core::model::LeaseInfo {
+                    lease_id: lease.id,
+                    port: entry.port,
+                    project_id: actual_project_id,
+                    warning: None,
+                };
+                let _ = state.events.send(Event::LeaseAssigned(info));
+                tracing::info!(
+                    "auto-leased docker port {} -> {} (project {})",
+                    entry.port,
+                    docker.container_name,
+                    project.name
+                );
+            }
+            Err(error) => {
+                tracing::warn!("auto-lease failed for port {}: {error}", entry.port);
+            }
         }
     }
 }
