@@ -69,7 +69,7 @@ pub fn assign_port(
         _ => None,
     };
 
-    let lease = registry.create_lease(&project.id, port, ttl_secs, command)?;
+    let lease = registry.create_lease(&project.id, port, ttl_secs, command, None)?;
     Ok(LeaseInfo {
         lease_id: lease.id,
         port,

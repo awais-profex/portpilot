@@ -321,6 +321,45 @@ async fn dispatch(req: Request, state: &Arc<SharedState>) -> Response {
                 Err(e) => Response::err(e.to_string()),
             }
         }
+        Request::RegisterDockerLease { project, port, container_name, command } => {
+            let _guard = state.assign_lock.lock().await;
+            let registered_project = match state.registry.ensure_project(&project) {
+                Ok(registered) => registered,
+                Err(error) => return Response::err(format!("ensure_project: {error}")),
+            };
+            match state.registry.list_leases() {
+                Ok(existing) => {
+                    if let Some(lease) = existing.into_iter().find(|lease| lease.port == port) {
+                        if lease.project_id == registered_project.id
+                            && lease.docker_container.as_deref() == Some(container_name.as_str())
+                        {
+                            return Response::ok(&portpilot_core::model::LeaseInfo {
+                                lease_id: lease.id,
+                                port,
+                                project_id: registered_project.id.clone(),
+                                warning: None,
+                            });
+                        }
+                        return Response::err(format!("port {port} is already leased"));
+                    }
+                }
+                Err(error) => return Response::err(format!("list leases: {error}")),
+            }
+            match state.registry.create_active_lease(
+                &registered_project.id, port, command, Some(container_name.clone()),
+            ) {
+                Ok(lease) => {
+                    let info = portpilot_core::model::LeaseInfo {
+                        lease_id: lease.id, port, project_id: registered_project.id.clone(), warning: None,
+                    };
+                    let _ = state.events.send(portpilot_core::model::Event::LeaseAssigned(info.clone()));
+                    tracing::info!("docker lease created: port {} -> container {} (project {})",
+                        port, container_name, registered_project.name);
+                    Response::ok(&info)
+                }
+                Err(error) => Response::err(error.to_string()),
+            }
+        }
         Request::StopDockerCompose { project_name, working_dir, force } => {
             match stop_docker_compose(&project_name, &working_dir, force).await {
                 Ok(message) => Response::ok(&message),

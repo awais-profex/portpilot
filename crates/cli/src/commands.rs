@@ -7,7 +7,9 @@ use portpilot_core::env_file::{resolve_preferred_port, write_env_port};
 use portpilot_core::project::project_for_path;
 use anyhow::{anyhow, Result};
 use tokio::process::Command;
-use std::time::Duration;
+use std::collections::HashSet;
+use std::time::{Duration, Instant};
+use portpilot_core::project::stable_id;
 
 #[cfg(unix)]
 fn set_process_group(cmd: &mut Command) {
@@ -212,6 +214,10 @@ pub async fn up(
     if cmd.is_empty() {
         anyhow::bail!("usage: portpilot up [-d] [--port N] [--write-env] -- <command>");
     }
+    // Route Docker Compose through managed pre-flight and lease registration.
+    if is_docker_compose(&cmd) {
+        return up_docker_compose(cmd, detach, port_override, write_env).await;
+    }
     let cwd = std::env::current_dir()?;
     let project = project_for_path(&cwd)
         .ok_or_else(|| anyhow!("no project marker above {}", cwd.display()))?;
@@ -309,6 +315,285 @@ pub async fn up(
 }
 
 
+
+fn is_docker_compose(cmd: &[String]) -> bool {
+    if cmd.len() >= 3 && cmd[0] == "docker" && cmd[1] == "compose" {
+        return cmd[2..].iter().any(|argument| argument == "up");
+    }
+    cmd.first().map(String::as_str) == Some("docker-compose")
+        && cmd[1..].iter().any(|argument| argument == "up")
+}
+
+#[derive(Default, Debug)]
+struct ComposeArgs {
+    config_files: Vec<String>,
+    project_name: Option<String>,
+    project_dir: Option<String>,
+    env_files: Vec<String>,
+    detach: bool,
+}
+
+fn parse_compose_args(args: &[String]) -> ComposeArgs {
+    let mut parsed = ComposeArgs::default();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-f" | "--file" => {
+                i += 1;
+                if let Some(value) = args.get(i) { parsed.config_files.push(value.clone()); }
+            }
+            "-p" | "--project-name" => {
+                i += 1;
+                if let Some(value) = args.get(i) { parsed.project_name = Some(value.clone()); }
+            }
+            "--project-directory" => {
+                i += 1;
+                if let Some(value) = args.get(i) { parsed.project_dir = Some(value.clone()); }
+            }
+            "--env-file" => {
+                i += 1;
+                if let Some(value) = args.get(i) { parsed.env_files.push(value.clone()); }
+            }
+            "-d" | "--detach" => parsed.detach = true,
+            _ => {}
+        }
+        i += 1;
+    }
+    parsed
+}
+
+fn build_config_args(parsed: &ComposeArgs) -> Vec<String> {
+    let mut args = Vec::new();
+    for file in &parsed.config_files {
+        args.push("-f".to_owned());
+        args.push(file.clone());
+    }
+    if let Some(name) = &parsed.project_name {
+        args.extend(["-p".to_owned(), name.clone()]);
+    }
+    if let Some(dir) = &parsed.project_dir {
+        args.extend(["--project-directory".to_owned(), dir.clone()]);
+    }
+    for file in &parsed.env_files {
+        args.extend(["--env-file".to_owned(), file.clone()]);
+    }
+    args.extend(["config".to_owned(), "--format".to_owned(), "json".to_owned()]);
+    args
+}
+
+fn extract_published_ports(config: &serde_json::Value) -> Vec<(u16, u16, String, String)> {
+    let mut output = Vec::new();
+    let Some(services) = config.get("services").and_then(serde_json::Value::as_object) else {
+        return output;
+    };
+    for (service_name, service) in services {
+        let Some(ports) = service.get("ports").and_then(serde_json::Value::as_array) else {
+            continue;
+        };
+        for entry in ports {
+            let (published, target, protocol) = match entry {
+                serde_json::Value::Object(object) => {
+                    let published = object.get("published").and_then(|value| {
+                        value.as_str().map(str::to_owned)
+                            .or_else(|| value.as_u64().map(|number| number.to_string()))
+                    }).and_then(|value| value.parse::<u16>().ok());
+                    let target = object.get("target").and_then(serde_json::Value::as_u64)
+                        .and_then(|number| u16::try_from(number).ok());
+                    let protocol = object.get("protocol").and_then(serde_json::Value::as_str)
+                        .unwrap_or("tcp").to_owned();
+                    (published, target, protocol)
+                }
+                serde_json::Value::String(spec) => {
+                    let (spec, protocol) = spec.split_once('/').unwrap_or((spec, "tcp"));
+                    let parts: Vec<&str> = spec.split(':').collect();
+                    if parts.len() == 2 {
+                        (parts[0].parse::<u16>().ok(), parts[1].parse::<u16>().ok(), protocol.to_owned())
+                    } else {
+                        (None, None, protocol.to_owned())
+                    }
+                }
+                _ => (None, None, "tcp".to_owned()),
+            };
+            if let (Some(host_port), Some(container_port)) = (published, target) {
+                if host_port > 0 && container_port > 0 {
+                    output.push((host_port, container_port, protocol, service_name.clone()));
+                }
+            }
+        }
+    }
+    output
+}
+
+async fn run_docker_compose_config(
+    config_args: &[String],
+    working_dir: &std::path::Path,
+) -> Result<serde_json::Value> {
+    let output = tokio::process::Command::new("docker")
+        .arg("compose")
+        .args(config_args)
+        .current_dir(working_dir)
+        .output()
+        .await?;
+    if !output.status.success() {
+        anyhow::bail!("docker compose config failed: {}", String::from_utf8_lossy(&output.stderr).trim());
+    }
+    Ok(serde_json::from_slice(&output.stdout)
+        .map_err(|error| anyhow!("docker compose config returned invalid JSON: {error}"))?)
+}
+
+async fn up_docker_compose(
+    cmd: Vec<String>,
+    detach: bool,
+    _port_override: Option<u16>,
+    _write_env: bool,
+) -> Result<()> {
+    let cwd = std::env::current_dir()?;
+    let compose_args = if cmd[0] == "docker" { &cmd[2..] } else { &cmd[1..] };
+    let parsed = parse_compose_args(compose_args);
+    let requested_dir = match &parsed.project_dir {
+        Some(path) => {
+            let path = std::path::PathBuf::from(path);
+            if path.is_absolute() { path } else { cwd.join(path) }
+        }
+        None => cwd.clone(),
+    };
+    let working_dir = std::fs::canonicalize(&requested_dir).unwrap_or(requested_dir);
+    let config = run_docker_compose_config(&build_config_args(&parsed), &cwd).await?;
+    let project_name = parsed.project_name.clone()
+        .or_else(|| config.get("name").and_then(serde_json::Value::as_str).map(str::to_owned))
+        .or_else(|| working_dir.file_name().map(|name| name.to_string_lossy().to_string()))
+        .unwrap_or_else(|| "compose".to_owned());
+    let project = ProjectRef {
+        id: format!("docker:{}", stable_id(&format!("{}:{}", working_dir.to_string_lossy(), project_name))),
+        name: project_name.clone(),
+        root: working_dir.to_string_lossy().to_string(),
+    };
+    let expected = extract_published_ports(&config);
+    let expected_ports: HashSet<u16> = expected.iter().map(|(host, _, _, _)| *host).collect();
+
+    if expected_ports.is_empty() {
+        eprintln!("[portpilot] no published ports in compose file — starting without leases");
+    } else {
+        let mut display_ports: Vec<u16> = expected_ports.iter().copied().collect();
+        display_ports.sort_unstable();
+        eprintln!("[portpilot] compose will claim {} port(s): {:?}", expected_ports.len(), display_ports);
+    }
+
+    let client = Client::new();
+    let ports_response = client.call(Request::ListPorts).await?;
+    if !ports_response.ok { anyhow::bail!("port pre-flight lookup failed: {}", ports_response.error.unwrap_or_default()); }
+    let current_ports: Vec<PortEntry> = serde_json::from_value(ports_response.payload.unwrap_or_default())?;
+    let leases_response = client.call(Request::ListLeases).await?;
+    if !leases_response.ok { anyhow::bail!("lease pre-flight lookup failed: {}", leases_response.error.unwrap_or_default()); }
+    let leases: Vec<Lease> = serde_json::from_value(leases_response.payload.unwrap_or_default())?;
+
+    let bound: HashSet<u16> = current_ports.iter().map(|entry| entry.port).collect();
+    let projects_response = client.call(Request::ListProjects).await?;
+    if !projects_response.ok { anyhow::bail!("project lookup failed: {}", projects_response.error.unwrap_or_default()); }
+    let projects: Vec<Project> = serde_json::from_value(projects_response.payload.unwrap_or_default())?;
+    let lease_project_id = projects.iter()
+        .find(|registered| registered.root == project.root)
+        .map(|registered| registered.id.clone())
+        .unwrap_or_else(|| project.id.clone());
+    let managed_docker_leases: HashSet<u16> = leases.iter()
+        .filter(|lease| lease.project_id == lease_project_id && lease.docker_container.is_some())
+        .map(|lease| lease.port)
+        .collect();
+    let mut conflicts = Vec::<(u16, String)>::new();
+    for port in &expected_ports {
+        if managed_docker_leases.contains(port) { continue; }
+        if bound.contains(port) {
+            let owner = current_ports.iter().find(|entry| entry.port == *port)
+                .map(|entry| entry.docker.as_ref()
+                    .map(|docker| format!("container '{}'", docker.container_name))
+                    .unwrap_or_else(|| format!("process '{}'", entry.process_name)))
+                .unwrap_or_else(|| "unknown".to_owned());
+            conflicts.push((*port, owner));
+        }
+    }
+    if !conflicts.is_empty() {
+        eprintln!("[portpilot] ✗ port conflict detected — compose was not started:");
+        for (port, owner) in &conflicts {
+            eprintln!("    port {port} is already in use by {owner}");
+        }
+        anyhow::bail!("resolve port conflicts before starting compose");
+    }
+
+    eprintln!("[portpilot] running: {}", cmd.join(" "));
+    let mut builder = tokio::process::Command::new(&cmd[0]);
+    builder.args(&cmd[1..]).current_dir(&cwd);
+    set_process_group(&mut builder);
+    let want_detach = detach || parsed.detach;
+
+    if !want_detach {
+        let mut child = builder.spawn()?;
+        let pid = child.id().ok_or_else(|| anyhow!("compose process has no pid"))?;
+        let status = wait_for_child(pid, &mut child).await?;
+        if !status.success() { anyhow::bail!("docker compose exited with {:?}", status.code()); }
+        return Ok(());
+    }
+
+    let mut child = builder.spawn()?;
+    let status = child.wait().await?;
+    if !status.success() {
+        anyhow::bail!("docker compose up -d exited with {:?}", status.code());
+    }
+    if expected_ports.is_empty() {
+        eprintln!("[portpilot] compose started (no published ports to lease)");
+        return Ok(());
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let response = client.call(Request::ListPorts).await?;
+        if !response.ok { anyhow::bail!("Docker port scan failed: {}", response.error.unwrap_or_default()); }
+        let current: Vec<PortEntry> = serde_json::from_value(response.payload.unwrap_or_default())?;
+        let matched: Vec<&PortEntry> = current.iter().filter(|entry| {
+            entry.docker.as_ref().and_then(|docker| docker.compose_project.as_deref())
+                == Some(project_name.as_str())
+                && expected_ports.contains(&entry.port)
+        }).collect();
+        let matched_ports: HashSet<u16> = matched.iter().map(|entry| entry.port).collect();
+
+        if expected_ports.is_subset(&matched_ports) {
+            let command = format!("docker compose -p {} up -d", project_name);
+            let mut registered = 0usize;
+            for entry in &matched {
+                if let Some(docker) = &entry.docker {
+                    match client.call(Request::RegisterDockerLease {
+                        project: project.clone(),
+                        port: entry.port,
+                        container_name: docker.container_name.clone(),
+                        command: Some(command.clone()),
+                    }).await {
+                        Ok(response) if response.ok => registered += 1,
+                        Ok(response) => eprintln!("    ! lease port {}: {}", entry.port, response.error.unwrap_or_default()),
+                        Err(error) => eprintln!("    ! lease port {}: {error}", entry.port),
+                    }
+                }
+            }
+            let mut shown: Vec<u16> = matched_ports.into_iter().collect();
+            shown.sort_unstable();
+            eprintln!(
+                "[portpilot] started {} published port(s) on {:?} — {} lease(s) registered",
+                shown.len(), shown, registered
+            );
+            if registered != shown.len() {
+                anyhow::bail!("compose is running, but one or more Docker port leases could not be registered");
+            }
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            anyhow::bail!(
+                "compose started but expected ports {:?} were not all discovered within 30s (discovered: {:?})",
+                expected_ports, matched_ports
+            );
+        }
+    }
+}
+
+
 fn has_compose_file(dir: &str) -> bool {
     const FILES: &[&str] = &["docker-compose.yml", "docker-compose.yaml", "compose.yml", "compose.yaml"];
     let path = std::path::Path::new(dir);
@@ -358,7 +643,7 @@ pub async fn down(project_arg: Option<String>, force: bool) -> Result<()> {
         match client.call(Request::ListLeases).await {
             Ok(response) if response.ok => {
                 let leases: Vec<Lease> = serde_json::from_value(response.payload.unwrap_or_default())?;
-                for lease in leases.into_iter().filter(|lease| lease.project_id == project.id) {
+                for lease in leases.into_iter().filter(|lease| lease.project_id == project.id && lease.docker_container.is_none()) {
                     did_something = true;
                     eprintln!("  stopping lease port {} (pid {:?})", lease.port, lease.pid);
                     match client.call(Request::StopLease {

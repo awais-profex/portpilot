@@ -63,6 +63,9 @@ impl Registry {
         if !cols.iter().any(|c| c == "command") {
             self.conn.execute("ALTER TABLE leases ADD COLUMN command TEXT", [])?;
         }
+        if !cols.iter().any(|c| c == "docker_container") {
+            self.conn.execute("ALTER TABLE leases ADD COLUMN docker_container TEXT", [])?;
+        }
         Ok(())
     }
 
@@ -149,6 +152,7 @@ impl Registry {
         port: u16,
         ttl_secs: i64,
         command: Option<String>,
+        docker_container: Option<String>,
     ) -> Result<Lease> {
         let now = Utc::now();
         let lease = Lease {
@@ -157,19 +161,21 @@ impl Registry {
             port,
             pid: None,
             command,
+            docker_container,
             state: LeaseState::Pending,
             created_at: now,
             expires_at: now + chrono::Duration::seconds(ttl_secs),
         };
         self.conn.execute(
-            "INSERT INTO leases (id,project_id,port,pid,command,state,created_at,expires_at)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+            "INSERT INTO leases (id,project_id,port,pid,command,docker_container,state,created_at,expires_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
             params![
                 lease.id,
                 lease.project_id,
                 lease.port,
                 lease.pid,
                 lease.command,
+                lease.docker_container,
                 serde_json::to_string(&lease.state)?.trim_matches('"'),
                 lease.created_at.to_rfc3339(),
                 lease.expires_at.to_rfc3339(),
@@ -180,7 +186,7 @@ impl Registry {
 
     pub fn list_leases(&self) -> Result<Vec<Lease>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id,project_id,port,pid,command,state,created_at,expires_at FROM leases",
+            "SELECT id,project_id,port,pid,command,docker_container,state,created_at,expires_at FROM leases",
         )?;
         let rows = stmt.query_map([], |row| {
             Ok((
@@ -189,14 +195,15 @@ impl Registry {
                 row.get::<_, u16>(2)?,
                 row.get::<_, Option<u32>>(3)?,
                 row.get::<_, Option<String>>(4)?,
-                row.get::<_, String>(5)?,
+                row.get::<_, Option<String>>(5)?,
                 row.get::<_, String>(6)?,
                 row.get::<_, String>(7)?,
+                row.get::<_, String>(8)?,
             ))
         })?;
         let mut out = Vec::new();
         for row in rows {
-            let (id, project_id, port, pid, command, state_s, created_s, expires_s) = row?;
+            let (id, project_id, port, pid, command, docker_container, state_s, created_s, expires_s) = row?;
             let state = match state_s.trim_matches('"') {
                 "active" => LeaseState::Active,
                 _ => LeaseState::Pending,
@@ -207,6 +214,7 @@ impl Registry {
                 port,
                 pid,
                 command,
+                docker_container,
                 state,
                 created_at: chrono::DateTime::parse_from_rfc3339(&created_s)
                     .map(|d| d.with_timezone(&Utc))
@@ -217,6 +225,44 @@ impl Registry {
             });
         }
         Ok(out)
+    }
+
+    /// Register a port that is already bound by a Docker container.
+    pub fn create_active_lease(
+        &self,
+        project_id: &str,
+        port: u16,
+        command: Option<String>,
+        docker_container: Option<String>,
+    ) -> Result<Lease> {
+        let now = Utc::now();
+        let lease = Lease {
+            id: Uuid::new_v4().to_string(),
+            project_id: project_id.to_string(),
+            port,
+            pid: None,
+            command,
+            docker_container,
+            state: LeaseState::Active,
+            created_at: now,
+            expires_at: now + chrono::Duration::days(365),
+        };
+        self.conn.execute(
+            "INSERT INTO leases (id,project_id,port,pid,command,docker_container,state,created_at,expires_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+            params![
+                lease.id,
+                lease.project_id,
+                lease.port,
+                lease.pid,
+                lease.command,
+                lease.docker_container,
+                serde_json::to_string(&lease.state)?.trim_matches('"'),
+                lease.created_at.to_rfc3339(),
+                lease.expires_at.to_rfc3339(),
+            ],
+        )?;
+        Ok(lease)
     }
 
     pub fn set_lease_pid(&self, id: &str, pid: u32) -> Result<()> {

@@ -28,6 +28,13 @@ pub enum Request {
         #[serde(default)]
         force: bool,
     },
+    RegisterDockerLease {
+        project: ProjectRef,
+        port: u16,
+        container_name: String,
+        #[serde(default)]
+        command: Option<String>,
+    },
     ReleaseLease { lease_id: String },
     ListLeases,
     ListEvents { limit: usize },

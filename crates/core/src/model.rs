@@ -65,6 +65,9 @@ pub struct Lease {
     pub pid: Option<u32>,
     #[serde(default)]
     pub command: Option<String>,
+    /// Container name when this lease tracks a Docker-published port.
+    #[serde(default)]
+    pub docker_container: Option<String>,
     pub state: LeaseState,
     pub created_at: DateTime<Utc>,
     pub expires_at: DateTime<Utc>,
