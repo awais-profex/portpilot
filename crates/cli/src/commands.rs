@@ -1,6 +1,7 @@
 use crate::client::{Client, rpc::{KillSignal, Request}};
 use portpilot_core::health::{Health, HealthStatus};
-use portpilot_core::model::{Lease, LeaseInfo, Project, ProjectRef};
+use portpilot_core::model::{Event, Lease, LeaseInfo, PortEntry, Project, ProjectRef};
+use portpilot_core::events::LoggedEvent;
 use portpilot_core::env_file::{resolve_preferred_port, write_env_port};
 use portpilot_core::project::project_for_path;
 use anyhow::{anyhow, Result};
@@ -422,4 +423,68 @@ fn fmt_health(h: Option<&Health>) -> String {
 
 fn truncate(s: &str, n: usize) -> String {
     if s.len() > n { format!("{}…", &s[..n-1]) } else { s.to_string() }
+}
+
+
+pub async fn events(limit: usize, event_type: Option<String>) -> Result<()> {
+    let client = Client::new();
+    let response = client.call(Request::ListEvents { limit: limit.min(1000) }).await?;
+    if !response.ok { anyhow::bail!(response.error.unwrap_or_default()); }
+    let events: Vec<LoggedEvent> = serde_json::from_value(response.payload.unwrap())?;
+    let filtered: Vec<_> = events.into_iter().filter(|entry| {
+        event_type.as_deref().map_or(true, |filter| event_type_name(&entry.event) == filter)
+    }).collect();
+    if filtered.is_empty() { println!("(no events)"); return Ok(()); }
+    for entry in filtered {
+        println!("{}  {}", entry.ts.format("%Y-%m-%d %H:%M:%S"), summarize_event(&entry.event));
+    }
+    Ok(())
+}
+
+pub async fn orphans() -> Result<()> {
+    let client = Client::new();
+    let response = client.call(Request::ListPorts).await?;
+    if !response.ok { anyhow::bail!(response.error.unwrap_or_default()); }
+    let ports: Vec<PortEntry> = serde_json::from_value(response.payload.unwrap())?;
+    let orphans: Vec<&PortEntry> = ports.iter().filter(|port| port.orphan).collect();
+    if orphans.is_empty() { println!("no orphan ports"); return Ok(()); }
+    println!("{:<6} {:<15} {:<8} {:<15} {}", "PORT", "PROCESS", "PID", "BIND", "PROJECT");
+    for port in orphans {
+        println!("{:<6} {:<15} {:<8} {:<15} {}",
+            port.port, truncate(&port.process_name, 15),
+            port.pid.map(|pid| pid.to_string()).unwrap_or("-".into()),
+            port.bind_addr,
+            port.project.as_ref().map(|project| project.name.as_str()).unwrap_or("(unknown)"));
+    }
+    Ok(())
+}
+
+fn event_type_name(event: &Event) -> &'static str {
+    match event {
+        Event::PortOpened(_) => "PortOpened",
+        Event::PortClosed { .. } => "PortClosed",
+        Event::ProjectRegistered(_) => "ProjectRegistered",
+        Event::LeaseAssigned(_) => "LeaseAssigned",
+        Event::LeaseReleased { .. } => "LeaseReleased",
+        Event::HealthUpdated { .. } => "HealthUpdated",
+        Event::OrphanDetected { .. } => "OrphanDetected",
+        Event::ScanTick { .. } => "ScanTick",
+    }
+}
+
+fn summarize_event(event: &Event) -> String {
+    match event {
+        Event::PortOpened(port) => format!("OPEN    port={} proc={} pid={:?} project={}",
+            port.port, port.process_name, port.pid,
+            port.project.as_ref().map(|project| project.name.as_str()).unwrap_or("-")),
+        Event::PortClosed { port, pid } => format!("CLOSE   port={} pid={:?}", port, pid),
+        Event::ProjectRegistered(project) => format!("PROJECT {}", project.name),
+        Event::LeaseAssigned(lease) => format!("LEASE+  port={} lease={}", lease.port, lease.lease_id),
+        Event::LeaseReleased { lease_id, port } => format!("LEASE-  port={} lease={}", port, lease_id),
+        Event::HealthUpdated { port, health } => format!("HEALTH  port={} status={:?}", port, health.status),
+        Event::OrphanDetected { port, pid, process_name, project } => format!(
+            "ORPHAN  port={} proc={} pid={:?} project={}", port, process_name, pid,
+            project.as_ref().map(|project| project.name.as_str()).unwrap_or("(unknown)")),
+        Event::ScanTick { at, count } => format!("TICK    at={} count={}", at.to_rfc3339(), count),
+    }
 }
