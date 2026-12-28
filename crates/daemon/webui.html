@@ -87,6 +87,8 @@
   }
   .kill:hover:not(:disabled) { background: #f85149; color: #0d1117; border-color: #f85149; }
   .kill:disabled { opacity: .4; cursor: not-allowed; }
+  .tunnel-link { display:inline-flex; padding:2px 8px; border-radius:10px; background:#0d419d; color:#fff; font-size:10px; text-decoration:none; }
+  .expose-btn { background:transparent; border:1px solid #30363d; color:#58a6ff; padding:2px 8px; border-radius:10px; cursor:pointer; font:inherit; font-size:10px; }
   .flash { animation: flash 1.4s ease-out; }
   @keyframes flash { 0% { background: #1f6feb55; } 100% { background: transparent; } }
   footer { padding: 12px 24px; color: #6e7681; font-size: 11px; border-top: 1px solid #21262d; }
@@ -104,7 +106,7 @@
   </div>
   <table>
     <thead><tr>
-      <th>Port</th><th>Process</th><th>PID</th><th>Project</th><th>Bind</th><th>Health</th><th></th>
+      <th>Port</th><th>Process</th><th>PID</th><th>Project</th><th>Bind</th><th>Health</th><th>Tunnel</th><th></th>
     </tr></thead>
     <tbody id="rows">
       <tr><td colspan="7" class="empty">Loading…</td></tr>
@@ -136,7 +138,7 @@ function render() {
   $count.textContent = `${list.length} port${list.length === 1 ? '' : 's'}`;
 
   if (!list.length) {
-    $rows.innerHTML = `<tr><td colspan="6" class="empty">${ports.length ? 'No matches.' : 'No listening ports.'}</td></tr>`;
+    $rows.innerHTML = `<tr><td colspan="8" class="empty">${ports.length ? 'No matches.' : 'No listening ports.'}</td></tr>`;
     return;
   }
 
@@ -146,11 +148,12 @@ function render() {
     if (isFresh) fresh.delete(k);
     return `<tr${isFresh ? ' class="flash"' : ''}>
       <td class="port">${p.port}</td>
-      <td>${esc(p.process_name)}${p.docker ? ` <span class="docker-badge" title="${esc(p.docker.image)}${p.docker.compose_service ? ' · ' + esc(p.docker.compose_service) : ''}">DOCKER</span>` : ''}${p.systemd ? ` <span class="systemd-badge" title="${esc(p.systemd.unit)}">SYSTEMD</span>` : ''}${p.orphan ? ' <span class="orphan-badge">ORPHAN</span>' : ''}</td>
+      <td>${esc(p.process_name)}${p.tunnel ? '<a class="tunnel-link" href="' + esc(p.tunnel.public_url) + '" target="_blank" rel="noopener"> 🌐</a>' : ''}${p.docker ? ` <span class="docker-badge" title="${esc(p.docker.image)}${p.docker.compose_service ? ' · ' + esc(p.docker.compose_service) : ''}">DOCKER</span>` : ''}${p.systemd ? ` <span class="systemd-badge" title="${esc(p.systemd.unit)}">SYSTEMD</span>` : ''}${p.orphan ? ' <span class="orphan-badge">ORPHAN</span>' : ''}</td>
       <td class="pid">${p.pid ?? '—'}</td>
       <td class="project">${esc(p.project?.name ?? '—')}</td>
       <td class="bind">${esc(String(p.bind_addr))}</td>
       ${healthCell(p)}
+      <td>${p.tunnel ? '<a class="tunnel-link" href="' + esc(p.tunnel.public_url) + '" target="_blank" rel="noopener">🌐 ' + esc(p.tunnel.provider) + '</a>' : (p.port >= 1024 ? '<button class="expose-btn" data-port="' + p.port + '">🌐 expose</button>' : '')}</td>
       <td>${p.pid ? `<button class="kill" data-port="${p.port}">kill</button>` : ''}</td>
     </tr>`;
   }).join('');
@@ -213,6 +216,16 @@ $rows.addEventListener('click', async (e) => {
   }
 });
 
+$rows.addEventListener('click', async (event) => {
+ const button=event.target.closest('.expose-btn'); if(!button)return; const port=Number(button.dataset.port); button.disabled=true; button.textContent='starting…';
+ try { const response=await fetch('/api/tunnels/start',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({port})}); if(!response.ok)throw new Error(await response.text()); refresh(); }
+ catch(error){button.textContent='failed';button.title=error.message;setTimeout(()=>{button.textContent='🌐 expose';button.disabled=false;},2000);}
+});
+$rows.addEventListener('contextmenu',async(event)=>{
+ const link=event.target.closest('.tunnel-link');if(!link)return;event.preventDefault();const port=Number(link.closest('tr').querySelector('.port').textContent);
+ if(!confirm('Stop tunnel on port '+port+'?'))return;
+ const response=await fetch('/api/tunnels/stop',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({port})});if(!response.ok)alert(await response.text());refresh();
+});
 function connectSSE() {
   const es = new EventSource('/api/events');
   es.onopen = () => {
@@ -235,6 +248,8 @@ function connectSSE() {
       } else if (ev.type === 'SystemdDetected' || ev.type === 'SystemdRemoved') {
         refresh();
       } else if (ev.type === 'OrphanDetected') {
+        refresh();
+      } else if (ev.type === 'TunnelStarted' || ev.type === 'TunnelStopped') {
         refresh();
       } else if (ev.type === 'HealthUpdated') {
         const p = ports.find(x => x.port === ev.port);
@@ -262,7 +277,7 @@ setInterval(refresh, 5000); // safety net
         <label>Filter <select id="events-filter">
           <option value="">All</option><option>PortOpened</option><option>PortClosed</option>
           <option>LeaseAssigned</option><option>LeaseReleased</option><option>HealthUpdated</option>
-          <option>OrphanDetected</option><option>DockerDetected</option><option>DockerRemoved</option><option>SystemdDetected</option><option>SystemdRemoved</option><option>ProjectRegistered</option><option>ScanTick</option>
+          <option>OrphanDetected</option><option>DockerDetected</option><option>DockerRemoved</option><option>SystemdDetected</option><option>SystemdRemoved</option><option>TunnelStarted</option><option>TunnelStopped</option><option>ProjectRegistered</option><option>ScanTick</option>
         </select></label>
         <label>Limit <input type="number" id="events-limit" value="100" min="1" max="1000" style="width:75px"></label>
         <button id="events-refresh" class="btn" style="margin-left:auto">Refresh</button>
@@ -276,7 +291,7 @@ const eventsModal = document.getElementById('events-modal');
 const eventsBody = document.getElementById('events-body');
 const eventsFilter = document.getElementById('events-filter');
 const eventsLimit = document.getElementById('events-limit');
-const eventClass = { PortOpened:'port', PortClosed:'port', LeaseAssigned:'lease', LeaseReleased:'lease', HealthUpdated:'health', OrphanDetected:'orphan', DockerDetected:'lease', DockerRemoved:'lease' };
+const eventClass = { PortOpened:'port', PortClosed:'port', LeaseAssigned:'lease', LeaseReleased:'lease', HealthUpdated:'health', OrphanDetected:'orphan', DockerDetected:'lease', DockerRemoved:'lease', TunnelStarted:'lease', TunnelStopped:'lease' };
 function summarizeLoggedEvent(ev) {
   switch (ev.type) {
     case 'PortOpened': return `port ${ev.port} · ${ev.process_name} · pid ${ev.pid ?? '—'} · ${ev.project?.name ?? '-'}`;
@@ -289,6 +304,8 @@ function summarizeLoggedEvent(ev) {
     case 'DockerRemoved': return `port ${ev.port} · container ${ev.container_id ?? ''}`;
     case 'SystemdDetected': return `port ${ev.port} · unit ${ev.info?.unit ?? ''}`;
     case 'SystemdRemoved': return `port ${ev.port} · unit ${ev.unit ?? ''}`;
+    case 'TunnelStarted': return `port ${ev.port} → ${ev.public_url} (${ev.provider})`;
+    case 'TunnelStopped': return `port ${ev.port}`;
     case 'ProjectRegistered': return ev.name;
     default: return JSON.stringify(ev);
   }
