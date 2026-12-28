@@ -30,6 +30,7 @@ impl PortScanner for ProcfsScanner {
                 project: None,          // filled by project mapper
                 started_at,
                 health: None,           // filled by daemon health loop
+                orphan: false,          // enriched by daemon watcher
             });
         }
         Ok(entries)

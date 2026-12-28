@@ -18,6 +18,9 @@ pub struct PortEntry {
     /// Populated by daemon at read time — always `None` from the scanner.
     #[serde(default)]
     pub health: Option<Health>,
+    /// Daemon-enriched: bound port without a lease (ports > 1024).
+    #[serde(default)]
+    pub orphan: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -86,5 +89,7 @@ pub enum Event {
     LeaseReleased { lease_id: String, port: u16 },
     /// Emitted when `health.status` changes (not every tick).
     HealthUpdated { port: u16, health: Health },
+    /// Emitted only when a port transitions into orphan status.
+    OrphanDetected { port: u16, pid: Option<u32>, process_name: String, project: Option<ProjectRef> },
     ScanTick { at: DateTime<Utc>, count: usize },
 }
