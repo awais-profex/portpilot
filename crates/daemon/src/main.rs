@@ -4,6 +4,7 @@ mod watcher;
 mod web;
 mod health;
 mod docker_task;
+mod metrics;
 
 use anyhow::Result;
 use portpilot_core::health::ProbeConfig;
@@ -37,6 +38,8 @@ async fn main() -> Result<()> {
         orphans: RwLock::new(HashMap::new()),
         event_log: Arc::clone(&event_log),
         docker: RwLock::new(HashMap::new()),
+        started_at: std::time::Instant::now(),
+        event_counts: RwLock::new(HashMap::new()),
     });
 
     // Subscribe before the watcher starts so early events are persisted.
@@ -51,6 +54,28 @@ async fn main() -> Result<()> {
                     },
                     Err(broadcast::error::RecvError::Lagged(count)) => {
                         tracing::warn!("event log subscriber lagged: dropped {count} events");
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        });
+    }
+
+
+    // Count broadcast events independently of the event-log subscriber.
+    {
+        let st = Arc::clone(&state);
+        let mut rx = st.events.subscribe();
+        tokio::spawn(async move {
+            loop {
+                match rx.recv().await {
+                    Ok(event) => {
+                        let event_type = metrics::event_type_name(&event).to_string();
+                        let mut counts = st.event_counts.write().await;
+                        *counts.entry(event_type).or_insert(0) += 1;
+                    }
+                    Err(broadcast::error::RecvError::Lagged(count)) => {
+                        tracing::warn!("metrics event counter lagged; dropped {count} events");
                     }
                     Err(broadcast::error::RecvError::Closed) => break,
                 }

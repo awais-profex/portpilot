@@ -22,6 +22,8 @@ const WEBUI_HTML: &str = include_str!("../webui.html");
 pub async fn run(port: u16, state: Arc<SharedState>) -> Result<()> {
     let app = Router::new()
         .route("/", get(serve_ui))
+        .route("/metrics", get(metrics_text))
+        .route("/api/metrics", get(metrics_json))
         .route("/api/ports", get(list_ports))
         .route("/api/ports/:port", get(get_port))
         .route("/api/ports/:port/kill", post(kill_port))
@@ -35,6 +37,22 @@ pub async fn run(port: u16, state: Arc<SharedState>) -> Result<()> {
     tracing::info!("web UI on http://{addr}");
     axum::serve(listener, app).await?;
     Ok(())
+}
+
+async fn metrics_text(State(state): State<Arc<SharedState>>) -> Response {
+    let body = crate::metrics::render(&state).await;
+    let mut response = body.into_response();
+    response.headers_mut().insert(
+        axum::http::header::CONTENT_TYPE,
+        axum::http::HeaderValue::from_static(
+            "text/plain; version=0.0.4; charset=utf-8",
+        ),
+    );
+    response
+}
+
+async fn metrics_json(State(state): State<Arc<SharedState>>) -> Json<serde_json::Value> {
+    Json(crate::metrics::render_json(&state).await)
 }
 
 async fn serve_ui() -> Html<&'static str> {

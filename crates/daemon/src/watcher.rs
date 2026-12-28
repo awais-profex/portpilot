@@ -20,6 +20,8 @@ pub struct SharedState {
     pub orphans: RwLock<HashMap<u16, Option<u32>>>,
     pub event_log: Arc<portpilot_core::events::EventLog>,
     pub docker: RwLock<HashMap<u16, DockerInfo>>,
+    pub started_at: std::time::Instant,
+    pub event_counts: RwLock<HashMap<String, u64>>,
 }
 
 pub async fn watch_loop(state: Arc<SharedState>, interval_ms: u64) {
