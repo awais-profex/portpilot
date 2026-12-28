@@ -146,6 +146,16 @@ impl Registry {
         Ok(out)
     }
 
+    /// Replace the stored expected-port list for a registered project.
+    pub fn set_expected_ports(&self, project_id: &str, ports: &[u16]) -> Result<()> {
+        let json = serde_json::to_string(ports)?;
+        self.conn.execute(
+            "UPDATE projects SET expected_ports = ?1 WHERE id = ?2",
+            params![json, project_id],
+        )?;
+        Ok(())
+    }
+
     pub fn create_lease(
         &self,
         project_id: &str,

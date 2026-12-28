@@ -1,6 +1,7 @@
 use crate::client::{Client, rpc::{KillSignal, Request}};
 use portpilot_core::health::{Health, HealthStatus};
-use portpilot_core::model::{Event, Lease, LeaseInfo, PortEntry, Project, ProjectRef};
+use portpilot_core::model::{Event, ExpectedPortsResult, Lease, LeaseInfo, PortEntry, Project, ProjectRef};
+use portpilot_core::import::import_from_project;
 use portpilot_core::docker::DockerInfo;
 use portpilot_core::tunnel::TunnelInfo;
 use portpilot_core::events::LoggedEvent;
@@ -1236,6 +1237,86 @@ async fn git_check_inner(quiet: bool) -> Result<()> {
     Ok(())
 }
 
+
+
+/// Import expected ports from the current project's recognized config files.
+pub async fn import(dry_run: bool, reset: bool, json_out: bool) -> Result<()> {
+    let cwd = std::env::current_dir()?;
+    let project = project_for_path(&cwd)
+        .ok_or_else(|| anyhow!("no project marker above {}", cwd.display()))?;
+    let imported = import_from_project(std::path::Path::new(&project.root));
+
+    // JSON output is intentionally read-only, even when --dry-run is omitted.
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&imported)?);
+        return Ok(());
+    }
+
+    if imported.is_empty() {
+        println!("[portpilot] no ports found in config files under {}", project.root);
+        println!();
+        println!("Recognized sources:");
+        println!("  - docker-compose.yml / compose.yml (fixed published ports)");
+        println!("  - package.json (scripts: --port N / PORT=N / -p N)");
+        println!("  - Cargo.toml ([package.metadata.portpilot])");
+        println!("  - pyproject.toml ([tool.portpilot])");
+        println!("  - .env / .env.local (PORT=)");
+        if !dry_run {
+            // An empty reset is meaningful: clear stale imported expectations.
+            if reset {
+                let response = Client::new().call(Request::SetExpectedPorts {
+                    project: project.clone(), ports: Vec::new(), reset: true,
+                }).await?;
+                if !response.ok { anyhow::bail!("{}", response.error.unwrap_or_default()); }
+                let result: ExpectedPortsResult = serde_json::from_value(response.payload.unwrap_or_default())?;
+                println!();
+                println!("[portpilot] expected_ports for '{}' cleared: {:?}", project.name, result.after);
+            }
+        }
+        return Ok(());
+    }
+
+    let mut grouped: std::collections::BTreeMap<u16, Vec<(String, String)>> =
+        std::collections::BTreeMap::new();
+    for entry in &imported {
+        grouped.entry(entry.port).or_default()
+            .push((entry.source.as_str().to_owned(), entry.detail.clone()));
+    }
+
+    println!("[portpilot] found {} unique port(s) for '{}':", grouped.len(), project.name);
+    for (port, sources) in &grouped {
+        println!("  {}", port);
+        for (source, detail) in sources {
+            println!("    ← {} ({})", source, detail);
+        }
+    }
+
+    if dry_run {
+        println!();
+        println!("[portpilot] dry-run — not saved to registry");
+        return Ok(());
+    }
+
+    let ports: Vec<u16> = grouped.keys().copied().collect();
+    let response = Client::new().call(Request::SetExpectedPorts {
+        project: project.clone(), ports, reset,
+    }).await?;
+    if !response.ok { anyhow::bail!("{}", response.error.unwrap_or_default()); }
+    let result: ExpectedPortsResult = serde_json::from_value(
+        response.payload.ok_or_else(|| anyhow!("import response had no payload"))?
+    )?;
+
+    println!();
+    println!("[portpilot] expected_ports for '{}' updated{}", project.name, if reset { " (reset)" } else { "" });
+    if result.added.is_empty() && result.removed.is_empty() {
+        println!("  no changes (already up to date)");
+    } else {
+        if !result.added.is_empty() { println!("  + {:?}", result.added); }
+        if !result.removed.is_empty() { println!("  - {:?}", result.removed); }
+    }
+    println!("  = {:?}", result.after);
+    Ok(())
+}
 
 pub async fn claim(write_env: bool, explicit_port: Option<u16>) -> Result<()> {
     let cwd = std::env::current_dir()?;

@@ -89,6 +89,18 @@ enum Cmd {
         #[command(subcommand)]
         cmd: GitCmd,
     },
+    /// Import expected ports from project config files
+    Import {
+        /// Show what would be imported without saving
+        #[arg(long)]
+        dry_run: bool,
+        /// Replace existing expected_ports instead of merging
+        #[arg(long)]
+        reset: bool,
+        /// Output parsed ports as JSON (implies dry-run)
+        #[arg(long)]
+        json: bool,
+    },
     Claim { #[arg(long)] write_env: bool, #[arg(long)] port: Option<u16> },
     ProjectPort { project: Option<String>, #[arg(long)] exit_code: bool },
     Ide { #[command(subcommand)] cmd: IdeCmd },
@@ -178,6 +190,7 @@ async fn main() -> Result<()> {
             None | Some(DockerCmd::List) => commands::docker().await,
             Some(DockerCmd::Stop { target, force }) => commands::docker_stop(target, force).await,
         },
+        Some(Cmd::Import { dry_run, reset, json }) => commands::import(dry_run, reset, json).await,
         Some(Cmd::Claim { write_env, port }) => commands::claim(write_env, port).await,
         Some(Cmd::ProjectPort { project, exit_code }) => commands::project_port(project, exit_code).await,
         Some(Cmd::Ide { cmd }) => match cmd {

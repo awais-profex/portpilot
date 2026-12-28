@@ -250,6 +250,34 @@ async fn dispatch(req: Request, state: &Arc<SharedState>) -> Response {
                 Err(e) => Response::err(e.to_string()),
             }
         }
+        Request::SetExpectedPorts { project, ports, reset } => {
+            if ports.iter().any(|port| *port == 0) {
+                return Response::err("expected ports must be between 1 and 65535");
+            }
+            let _guard = state.assign_lock.lock().await;
+            let registered = match state.registry.ensure_project(&project) {
+                Ok(project) => project,
+                Err(error) => return Response::err(format!("ensure_project: {error}")),
+            };
+            let before = registered.expected_ports.clone();
+            let mut after = if reset { ports } else {
+                let mut merged = before.clone();
+                merged.extend(ports);
+                merged
+            };
+            after.sort_unstable();
+            after.dedup();
+
+            match state.registry.set_expected_ports(&registered.id, &after) {
+                Ok(()) => {
+                    let added = after.iter().filter(|port| !before.contains(port)).copied().collect();
+                    let removed = before.iter().filter(|port| !after.contains(port)).copied().collect();
+                    tracing::info!("expected_ports updated for '{}': {:?}", registered.name, after);
+                    Response::ok(&portpilot_core::model::ExpectedPortsResult { before, after, added, removed })
+                }
+                Err(error) => Response::err(error.to_string()),
+            }
+        }
         Request::RecordLeasePid { lease_id, pid } => {
             match state.registry.set_lease_pid(&lease_id, pid) {
                 Ok(()) => Response::ok(&format!("pid {pid} recorded")),

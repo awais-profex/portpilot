@@ -15,6 +15,12 @@ pub enum Request {
         #[serde(default)]
         command: Option<String>,
     },
+    SetExpectedPorts {
+        project: ProjectRef,
+        ports: Vec<u16>,
+        #[serde(default)]
+        reset: bool,
+    },
     RecordLeasePid { lease_id: String, pid: u32 },
     StopLease { lease_id: String, force: bool, wait_ms: u64 },
     StopDockerCompose {

@@ -11,6 +11,7 @@ pub mod registry;
 pub mod scanner;
 pub mod systemd;
 pub mod tunnel;
+pub mod import;
 
 pub use assign::*;
 pub use env_file::*;

@@ -91,6 +91,15 @@ pub struct LeaseInfo {
     pub warning: Option<String>,
 }
 
+/// Result of replacing or merging a project's expected port configuration.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExpectedPortsResult {
+    pub before: Vec<u16>,
+    pub after: Vec<u16>,
+    pub added: Vec<u16>,
+    pub removed: Vec<u16>,
+}
+
 /// Events broadcast by daemon (TUI + future WebSocket clients subscribe).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type")]
