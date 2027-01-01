@@ -1,5 +1,7 @@
 # PortPilot
 
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
+
 > **Never hit `EADDRINUSE` again.** A local daemon + TUI + web UI that knows every listening port on your machine, maps it to a project, manages port assignments so conflicts never happen, and lets you expose or proxy any service with one command.
 
 ```
@@ -516,7 +518,6 @@ The workspace has three crates:
 ---
 
 ## License
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 MIT — see `LICENSE` for details.
 
 ---
