@@ -64,7 +64,7 @@ Existing tools solve fragments: `lsof` for native, `Traefik` for Docker, `ngrok`
 ### Build from source
 
 ```bash
-git clone https://github.com/yourname/portpilot
+git clone https://github.com/awais-profex/portpilot
 cd portpilot
 cargo build --release
 
@@ -496,7 +496,7 @@ Pull requests welcome. For major changes, open an issue first to discuss.
 
 ```bash
 # Development
-git clone https://github.com/yourname/portpilot
+git clone https://github.com/awais-profex/portpilot
 cd portpilot
 cargo build
 cargo test
