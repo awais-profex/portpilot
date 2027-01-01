@@ -1,6 +1,9 @@
 # PortPilot
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
+[![Rust](https://img.shields.io/badge/rust-1.75%2B-orange.svg)](https://www.rust-lang.org/)
+[![Platform](https://img.shields.io/badge/platform-linux-lightgrey.svg)]()
+[![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](https://github.com/awais-profex/portpilot/pulls)
 
 > **Never hit `EADDRINUSE` again.** A local daemon + TUI + web UI that knows every listening port on your machine, maps it to a project, manages port assignments so conflicts never happen, and lets you expose or proxy any service with one command.
 
